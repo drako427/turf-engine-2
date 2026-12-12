@@ -99,6 +99,81 @@ service cloud.firestore {
              get(/databases/$(database)/documents/turfs/$(turfId)).data.verificationStatus == 'verified';
     }
 
+    function isVerifiedOwnerOfTournament(tournamentId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+             isVerifiedOwnerOfTurf(get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.turfId) &&
+             get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.ownerId == request.auth.uid;
+    }
+
+    function hhMmToMinutes(t) {
+      return int(t[0:2]) * 60 + int(t[3:5]);
+    }
+
+    function isoDateStartMillis(d) {
+      return timestamp.date(int(d[0:4]), int(d[5:7]), int(d[8:10])).toMillis();
+    }
+
+    function isValidOpeningHours(oh) {
+      return oh is map &&
+             oh.keys().hasAll(['mode', 'openTime', 'closeTime']) &&
+             oh.keys().hasOnly(['mode', 'openTime', 'closeTime']) &&
+             oh.openTime is string &&
+             oh.closeTime is string &&
+             (
+               (oh.mode == '24_7' &&
+                oh.openTime == '00:00' &&
+                oh.closeTime == '24:00') ||
+               (oh.mode == 'custom' &&
+                isValidTimeHhMm(oh.openTime) &&
+                oh.openTime != '24:00' &&
+                isValidTimeHhMm(oh.closeTime) &&
+                oh.closeTime != oh.openTime)
+             );
+    }
+
+    function turfHasOpeningHoursMap(turfData) {
+      return 'openingHours' in turfData &&
+             turfData.openingHours is map &&
+             'mode' in turfData.openingHours &&
+             turfData.openingHours.mode in ['custom', '24_7'];
+    }
+
+    function turfOpenMinutes(turfData) {
+      return turfHasOpeningHoursMap(turfData)
+        ? (turfData.openingHours.mode == '24_7'
+            ? 0
+            : hhMmToMinutes(turfData.openingHours.openTime))
+        : (('openTime' in turfData && turfData.openTime is string)
+            ? hhMmToMinutes(turfData.openTime)
+            : 480);
+    }
+
+    function turfCloseMinutes(turfData) {
+      return turfHasOpeningHoursMap(turfData)
+        ? (turfData.openingHours.mode == '24_7'
+            ? 1440
+            : ((turfData.openingHours.closeTime == '00:00' && turfData.openingHours.openTime != '00:00')
+                ? 1440
+                : hhMmToMinutes(turfData.openingHours.closeTime)))
+        : (('closeTime' in turfData && turfData.closeTime is string)
+            ? hhMmToMinutes(turfData.closeTime)
+            : 1380);
+    }
+
+    function turfMaxBookingMinutes(turfData) {
+      return ('maxBookingMinutes' in turfData && turfData.maxBookingMinutes is int)
+        ? turfData.maxBookingMinutes
+        : 180;
+    }
+
+    function isVerifiedOwnerData(turfData) {
+      return turfData.ownerId == request.auth.uid &&
+             turfData.verificationStatus == 'verified' &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner';
+    }
+
     // --- VALIDATION BLUEPRINTS ---
     function isValidOwnerMembershipConfig(data) {
       return data.code is string && data.code.size() >= 4 && data.code.size() <= 64 &&
@@ -138,7 +213,9 @@ service cloud.firestore {
              data.timeSlots is list && data.timeSlots.size() <= 24 && (data.timeSlots.size() == 0 || data.timeSlots[0] is string) &&
              (!('openTime' in data) || isValidTimeHhMm(data.openTime)) &&
              (!('closeTime' in data) || isValidTimeHhMm(data.closeTime)) &&
+             (!('openingHours' in data) || data.openingHours == null || isValidOpeningHours(data.openingHours)) &&
              (!('slotMinutes' in data) || data.slotMinutes in [60, 90]) &&
+             (!('maxBookingMinutes' in data) || data.maxBookingMinutes in [0, 60, 90, 120, 180, 240]) &&
              (!('photos' in data) || isValidTurfPhotos(data.photos)) &&
              (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
              (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 30)) &&
@@ -146,6 +223,254 @@ service cloud.firestore {
              data.isOpen is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidDayScheduleDoc(data, dateIso) {
+      return data.keys().hasAll(['date', 'ranges', 'lastChangedRangeId', 'updatedAt']) &&
+             data.keys().hasOnly(['date', 'ranges', 'lastChangedRangeId', 'secondaryChangedRangeId', 'updatedAt']) &&
+             data.date == dateIso &&
+             data.ranges is map &&
+             data.ranges.size() <= 48 &&
+             isValidId(data.lastChangedRangeId) &&
+             (!('secondaryChangedRangeId' in data) || isValidId(data.secondaryChangedRangeId)) &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    // Strict PII-free range validation (customerName, phone, userId are rejected by hasOnly)
+    function isValidBusyRangeWithBounds(entry, rangeKey, dayStartMs, openMins, closeMins) {
+      let e = entry;
+      let isTerminal = e.status in ['completed', 'cancelled', 'no_show'];
+      let isOvernightEarly = !isTerminal && openMins > closeMins && e.endMinute <= closeMins;
+      let isOvernightLate = !isTerminal && openMins > closeMins && e.startMinute >= openMins;
+      let bandStartMin = isTerminal ? 0 : (isOvernightEarly ? 0 : openMins);
+      let bandEndMin = isTerminal ? 1440 : (isOvernightLate ? 1440 : closeMins);
+      let minMs = dayStartMs + bandStartMin * 60000;
+      let maxMs = dayStartMs + bandEndMin * 60000;
+      return e is map &&
+             e.keys().hasAll(['id', 'kind', 'status', 'startMinute', 'endMinute', 'startAtMillis', 'endAtMillis', 'durationMinutes']) &&
+             e.keys().hasOnly(['id', 'kind', 'status', 'startMinute', 'endMinute', 'startAtMillis', 'endAtMillis', 'durationMinutes', 'startedAt', 'endsAt', 'delayedFromMillis']) &&
+             e.id == rangeKey &&
+             isValidId(rangeKey) &&
+             e.kind in ['player', 'walk_in', 'block', 'tournament'] &&
+             e.status in ['booked', 'in_progress', 'completed', 'blocked', 'cancelled', 'no_show'] &&
+             e.startMinute is int &&
+             e.endMinute is int &&
+             e.durationMinutes is int &&
+             e.startMinute >= bandStartMin &&
+             e.endMinute >= e.startMinute &&
+             e.endMinute <= bandEndMin &&
+             (isTerminal || e.endMinute > e.startMinute) &&
+             e.durationMinutes >= 0 &&
+             e.durationMinutes <= 1440 &&
+             e.startAtMillis is int &&
+             e.endAtMillis is int &&
+             e.startAtMillis >= minMs &&
+             e.endAtMillis > e.startAtMillis &&
+             e.endAtMillis <= maxMs &&
+             (!('startedAt' in e) || e.startedAt == null || (e.startedAt is timestamp && e.startedAt <= request.time)) &&
+             (!('endsAt' in e) || e.endsAt == null || (e.endsAt is timestamp && e.endsAt.toMillis() <= maxMs)) &&
+             (!('delayedFromMillis' in e) || (e.delayedFromMillis is int && e.delayedFromMillis >= minMs));
+    }
+
+    function isValidPlayerBookRangeWithBounds(entry, rangeKey, dayStartMs, turfData, openMins, closeMins) {
+      let e = entry;
+      let maxBookMins = turfMaxBookingMinutes(turfData);
+      return isValidBusyRangeWithBounds(e, rangeKey, dayStartMs, openMins, closeMins) &&
+             e.kind == 'player' &&
+             e.status == 'booked' &&
+             e.startMinute % 30 == 0 &&
+             e.durationMinutes == e.endMinute - e.startMinute &&
+             e.durationMinutes >= 60 &&
+             e.durationMinutes % 30 == 0 &&
+             (maxBookMins == 0 || e.durationMinutes <= maxBookMins) &&
+             e.startAtMillis == dayStartMs + e.startMinute * 60000 &&
+             e.endAtMillis == dayStartMs + e.endMinute * 60000 &&
+             e.startAtMillis > request.time.toMillis() &&
+             !('startedAt' in e) &&
+             !('endsAt' in e) &&
+             !('delayedFromMillis' in e);
+    }
+
+    function hasAtomicBookingQuotaEntry(uid, bookingId, endMs) {
+      let qPath = /databases/$(database)/documents/users/$(uid)/quotas/bookings;
+      return existsAfter(qPath) &&
+             bookingId in getAfter(qPath).data.activeBookings &&
+             getAfter(qPath).data.activeBookings[bookingId] == endMs;
+    }
+
+    function isValidAddedBookingQuotaEntry(userId, bookingId, val) {
+      let ubPath = /databases/$(database)/documents/users/$(userId)/bookings/$(bookingId);
+      return val is int &&
+             val > request.time.toMillis() &&
+             existsAfter(ubPath) &&
+             getAfter(ubPath).data.status == 'confirmed' &&
+             getAfter(ubPath).data.endAtMillis == val;
+    }
+
+    function isBookingSlotFreed(userId, bookingId, storedEndMs) {
+      let ubPath = /databases/$(database)/documents/users/$(userId)/bookings/$(bookingId);
+      return storedEndMs <= request.time.toMillis() ||
+             (exists(ubPath) && get(ubPath).data.status != 'confirmed') ||
+             (existsAfter(ubPath) && getAfter(ubPath).data.status in ['cancelled', 'no_show']);
+    }
+
+    function isValidBookingQuotaUpdate(userId) {
+      let prev = existing().activeBookings;
+      let next = incoming().activeBookings;
+      let d = next.diff(prev);
+      let k = incoming().lastBookingId;
+      let oldKeys = prev.keys();
+      return prev.size() <= 2 &&
+             d.changedKeys().size() == 0 &&
+             (
+               (d.addedKeys().size() == 0 && (k == 'none' || isValidId(k))) ||
+               (isValidId(k) &&
+                k in next &&
+                d.addedKeys().hasOnly([k]) &&
+                isValidAddedBookingQuotaEntry(userId, k, next[k]))
+             ) &&
+             (oldKeys.size() < 1 || oldKeys[0] in next || isBookingSlotFreed(userId, oldKeys[0], prev[oldKeys[0]])) &&
+             (oldKeys.size() < 2 || oldKeys[1] in next || isBookingSlotFreed(userId, oldKeys[1], prev[oldKeys[1]]));
+    }
+
+    function isAtomicPlayerBookingCreated(turfId, rangeKey, entry, pricePerHour) {
+      let bPath = /databases/$(database)/documents/turfs/$(turfId)/bookings/$(rangeKey);
+      let bData = getAfter(bPath).data;
+      return existsAfter(bPath) &&
+             bData.source == 'player' &&
+             bData.playerUserId == request.auth.uid &&
+             bData.status == 'confirmed' &&
+             bData.rangeId == rangeKey &&
+             bData.startAtMillis == entry.startAtMillis &&
+             bData.endAtMillis == entry.endAtMillis &&
+             bData.durationMinutes == entry.durationMinutes &&
+             bData.totalPrice == int((entry.durationMinutes * pricePerHour + 30) / 60) &&
+             hasAtomicBookingQuotaEntry(request.auth.uid, rangeKey, entry.endAtMillis);
+    }
+
+    function isValidDayScheduleCreate(turfId, dateIso) {
+      let turfData = get(/databases/$(database)/documents/turfs/$(turfId)).data;
+      let dayStartMs = isoDateStartMillis(dateIso);
+      let openMins = turfOpenMinutes(turfData);
+      let closeMins = turfCloseMinutes(turfData);
+      let ranges = incoming().ranges;
+      let k = incoming().lastChangedRangeId;
+      return (
+               (isVerifiedOwnerData(turfData) || isAdmin()) &&
+               (
+                 (ranges.size() == 0 && k == 'init') ||
+                 (ranges.keys().hasOnly([k]) &&
+                  isValidBusyRangeWithBounds(ranges[k], k, dayStartMs, openMins, closeMins))
+               )
+             ) ||
+             (
+               turfData.verificationStatus == 'verified' &&
+               ranges.keys().hasOnly([k]) &&
+               isValidPlayerBookRangeWithBounds(ranges[k], k, dayStartMs, turfData, openMins, closeMins) &&
+               isAtomicPlayerBookingCreated(turfId, k, ranges[k], turfData.pricePerHour)
+             );
+    }
+
+    function isValidOwnerScheduleUpdate(turfData, dateIso) {
+      let dayStartMs = isoDateStartMillis(dateIso);
+      let openMins = turfOpenMinutes(turfData);
+      let closeMins = turfCloseMinutes(turfData);
+      let inc = incoming();
+      let nextRanges = inc.ranges;
+      let k = inc.lastChangedRangeId;
+      let d = nextRanges.diff(existing().ranges);
+      return (d.addedKeys().size() == 0 && d.changedKeys().size() == 0 && d.removedKeys().hasOnly([k])) ||
+             (
+               d.removedKeys().size() == 0 &&
+               k in nextRanges &&
+               isValidBusyRangeWithBounds(nextRanges[k], k, dayStartMs, openMins, closeMins) &&
+               (
+                 d.affectedKeys().hasOnly([k]) ||
+                 (
+                   'secondaryChangedRangeId' in inc &&
+                   inc.secondaryChangedRangeId in nextRanges &&
+                   d.affectedKeys().hasOnly([k, inc.secondaryChangedRangeId]) &&
+                   isValidBusyRangeWithBounds(nextRanges[inc.secondaryChangedRangeId], inc.secondaryChangedRangeId, dayStartMs, openMins, closeMins)
+                 )
+               )
+             );
+    }
+
+    function isValidPlayerScheduleUpdate(turfId, turfData, dateIso) {
+      let dayStartMs = isoDateStartMillis(dateIso);
+      let openMins = turfOpenMinutes(turfData);
+      let closeMins = turfCloseMinutes(turfData);
+      let nextRanges = incoming().ranges;
+      let prevRanges = existing().ranges;
+      let k = incoming().lastChangedRangeId;
+      let d = nextRanges.diff(prevRanges);
+      return turfData.verificationStatus == 'verified' &&
+             k in nextRanges &&
+             d.removedKeys().size() == 0 &&
+             (
+               (
+                 d.addedKeys().hasOnly([k]) &&
+                 d.changedKeys().size() == 0 &&
+                 isValidPlayerBookRangeWithBounds(nextRanges[k], k, dayStartMs, turfData, openMins, closeMins) &&
+                 isAtomicPlayerBookingCreated(turfId, k, nextRanges[k], turfData.pricePerHour)
+               ) ||
+               (
+                 d.changedKeys().hasOnly([k]) &&
+                 d.addedKeys().size() == 0 &&
+                 k in prevRanges &&
+                 prevRanges[k].kind == 'player' &&
+                 prevRanges[k].status == 'booked' &&
+                 nextRanges[k] is map &&
+                 nextRanges[k].diff(prevRanges[k]).affectedKeys().hasOnly(['status']) &&
+                 nextRanges[k].status == 'cancelled' &&
+                 exists(/databases/$(database)/documents/turfs/$(turfId)/bookings/$(k)) &&
+                 get(/databases/$(database)/documents/turfs/$(turfId)/bookings/$(k)).data.playerUserId == request.auth.uid &&
+                 getAfter(/databases/$(database)/documents/turfs/$(turfId)/bookings/$(k)).data.status == 'cancelled' &&
+                  existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/bookings/$(k)) &&
+                  getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/bookings/$(k)).data.status == 'cancelled' &&
+                  (!existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/quotas/bookings) ||
+                   !(k in getAfter(/databases/$(database)/documents/users/$(request.auth.uid)/quotas/bookings).data.activeBookings))
+               )
+             );
+    }
+
+    function isValidDayScheduleUpdate(turfId, dateIso) {
+      let turfData = get(/databases/$(database)/documents/turfs/$(turfId)).data;
+      return (isVerifiedOwnerData(turfData) || isAdmin())
+        ? isValidOwnerScheduleUpdate(turfData, dateIso)
+        : isValidPlayerScheduleUpdate(turfId, turfData, dateIso);
+    }
+
+    function isValidAtomicPlayerVenueBookingCreate(turfId, bookingId) {
+      let turfData = get(/databases/$(database)/documents/turfs/$(turfId)).data;
+      let b = incoming();
+      let schedPath = /databases/$(database)/documents/turfs/$(turfId)/day_schedules/$(b.date);
+      let schedData = getAfter(schedPath).data;
+      return turfData.verificationStatus == 'verified' &&
+             b.source == 'player' &&
+             'playerUserId' in b &&
+             b.playerUserId == request.auth.uid &&
+             b.ownerId == turfData.ownerId &&
+             b.status == 'confirmed' &&
+             b.phone is string &&
+             b.phone.size() >= 4 &&
+             b.phone.size() <= 30 &&
+             'date' in b &&
+             'rangeId' in b &&
+             b.rangeId == bookingId &&
+             'startAtMillis' in b &&
+             'endAtMillis' in b &&
+             'durationMinutes' in b &&
+             b.startAtMillis > request.time.toMillis() &&
+             b.totalPrice == int((b.durationMinutes * turfData.pricePerHour + 30) / 60) &&
+             existsAfter(schedPath) &&
+             bookingId in schedData.ranges &&
+             schedData.ranges[bookingId].kind == 'player' &&
+             schedData.ranges[bookingId].status == 'booked' &&
+             schedData.ranges[bookingId].startAtMillis == b.startAtMillis &&
+             schedData.ranges[bookingId].endAtMillis == b.endAtMillis &&
+             hasAtomicBookingQuotaEntry(request.auth.uid, bookingId, b.endAtMillis);
     }
 
     function isValidTurfSlot(data) {
@@ -164,8 +489,9 @@ service cloud.firestore {
       return prevStatus == nextStatus ||
              (prevStatus == 'available' && nextStatus in ['booked', 'blocked', 'in_progress']) ||
              (prevStatus == 'booked' && nextStatus in ['in_progress', 'available']) ||
-             (prevStatus == 'in_progress' && nextStatus in ['completed', 'available']) ||
-             (prevStatus == 'blocked' && nextStatus == 'available');
+             (prevStatus == 'in_progress' && nextStatus in ['completed', 'available', 'booked']) ||
+             (prevStatus == 'completed' && nextStatus in ['available', 'booked', 'blocked', 'in_progress']) ||
+             (prevStatus == 'blocked' && nextStatus in ['available', 'in_progress']);
     }
 
     function isValidTurfVenueBooking(data, turfId) {
@@ -181,6 +507,16 @@ service cloud.firestore {
              data.paid is bool &&
              (!('slotId' in data) || (data.slotId is string && isValidSlotId(data.slotId))) &&
              (!('slotIds' in data) || (data.slotIds is list && data.slotIds.size() >= 1 && data.slotIds.size() <= 16 && data.slotIds[0] is string)) &&
+             (!('rangeId' in data) || (data.rangeId is string && isValidId(data.rangeId))) &&
+             (!('playerUserId' in data) || (data.playerUserId is string && isValidId(data.playerUserId))) &&
+             (!('startAtMillis' in data) || data.startAtMillis is int) &&
+             (!('endAtMillis' in data) || (data.endAtMillis is int && (!('startAtMillis' in data) || data.endAtMillis > data.startAtMillis))) &&
+             (!('originalStartAtMillis' in data) || data.originalStartAtMillis is int) &&
+             (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes > 0 && data.durationMinutes <= 1440)) &&
+             (!('wasDelayed' in data) || data.wasDelayed is bool) &&
+             (!('delayReason' in data) || (data.delayReason is string && data.delayReason.size() <= 200)) &&
+             (!('cancelledBy' in data) || data.cancelledBy in ['owner', 'player']) &&
+             (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 200)) &&
              data.turfId == turfId &&
              data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
              data.status in ['confirmed', 'in_progress', 'completed', 'no_show', 'cancelled'] &&
@@ -189,15 +525,26 @@ service cloud.firestore {
     }
 
     function isValidTurfBooking(data) {
-      return data.userId is string && data.userId == request.auth.uid &&
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.turfId is string && data.turfId.size() >= 1 && data.turfId.size() <= 64 &&
              data.turfName is string && data.turfName.size() >= 1 && data.turfName.size() <= 80 &&
              data.turfLocation is string && data.turfLocation.size() >= 1 && data.turfLocation.size() <= 80 &&
              data.pricePerHour is int && data.pricePerHour >= 0 && data.pricePerHour <= 50000 &&
+             (!('totalPrice' in data) || (data.totalPrice is int && data.totalPrice >= 0 && data.totalPrice <= 500000)) &&
              data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 40 &&
+             (!('dateIso' in data) || isValidIsoDate(data.dateIso)) &&
              data.timeSlot is string && data.timeSlot.size() >= 1 && data.timeSlot.size() <= 40 &&
+             (!('startAtMillis' in data) || data.startAtMillis is int) &&
+             (!('endAtMillis' in data) || (data.endAtMillis is int && (!('startAtMillis' in data) || data.endAtMillis > data.startAtMillis))) &&
+             (!('originalStartAtMillis' in data) || data.originalStartAtMillis is int) &&
+             (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes >= 60 && data.durationMinutes <= 1440)) &&
+             (!('rangeId' in data) || (data.rangeId is string && isValidId(data.rangeId))) &&
+             (!('wasDelayed' in data) || data.wasDelayed is bool) &&
+             (!('delayReason' in data) || (data.delayReason is string && data.delayReason.size() <= 200)) &&
+             (!('cancelledBy' in data) || data.cancelledBy in ['owner', 'player']) &&
+             (!('cancelReason' in data) || (data.cancelReason is string && data.cancelReason.size() <= 200)) &&
              data.pitchFormat is string && data.pitchFormat.size() >= 1 && data.pitchFormat.size() <= 30 &&
-             data.status in ['confirmed', 'cancelled'] &&
+             data.status in ['confirmed', 'cancelled', 'no_show'] &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
@@ -215,20 +562,308 @@ service cloud.firestore {
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
     }
 
-    function isValidMatchChallenge(data) {
-      return data.userId is string && data.userId == request.auth.uid &&
-             data.hostTeamName is string && data.hostTeamName.size() >= 1 && data.hostTeamName.size() <= 80 &&
-             data.opponentName is string && data.opponentName.size() >= 1 && data.opponentName.size() <= 80 &&
-             data.turfName is string && data.turfName.size() >= 1 && data.turfName.size() <= 80 &&
-             data.stakeLabel is string && data.stakeLabel.size() >= 1 && data.stakeLabel.size() <= 40 &&
-             data.format is string && data.format.size() >= 1 && data.format.size() <= 30 &&
-             data.scheduleLabel is string && data.scheduleLabel.size() >= 1 && data.scheduleLabel.size() <= 60 &&
-             data.playersCount is int && data.playersCount >= 1 && data.playersCount <= 44 &&
-             data.maxPlayers is int && data.maxPlayers >= 2 && data.maxPlayers <= 44 &&
-             data.isCreatedByUser is bool &&
-             data.status in ['open', 'accepted', 'completed'] &&
+    function isBeforeOrOnDeadlineGmt(deadlineIso) {
+      return isValidIsoDate(deadlineIso) &&
+             (isoDateStartMillis(deadlineIso) + 86400000) > request.time.toMillis();
+    }
+
+    function isValidTournament(data) {
+      return data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.turfId is string && isValidId(data.turfId) &&
+             data.turfName is string && data.turfName.size() >= 2 && data.turfName.size() <= 80 &&
+             data.turfArea is string && data.turfArea.size() >= 2 && data.turfArea.size() <= 60 &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.bannerPhoto is string && data.bannerPhoto.size() <= 140000 &&
+             data.format in ['knockout', 'league', 'groups_knockout'] &&
+             (!('stage' in data) || data.stage in ['registration', 'league', 'groups', 'qualifiers_pending', 'knockout', 'completed']) &&
+             (!('groupCount' in data) || data.groupCount == null || data.groupCount in [1, 2, 4]) &&
+             (!('advancePerGroup' in data) || data.advancePerGroup == null || data.advancePerGroup in [1, 2, 3]) &&
+             (data.format != 'groups_knockout' ||
+              !('groupCount' in data) || data.groupCount == null ||
+              !('advancePerGroup' in data) || data.advancePerGroup == null ||
+              (data.groupCount * data.advancePerGroup) >= 2) &&
+             (!('groups' in data) || (data.groups is map && data.groups.size() <= 4)) &&
+             (!('groupQualifiers' in data) || (data.groupQualifiers is map && data.groupQualifiers.size() <= 4)) &&
+             isValidIsoDate(data.startDate) &&
+             isValidIsoDate(data.endDate) &&
+             isValidIsoDate(data.registrationDeadline) &&
+             data.maxTeams in [4, 8, 16] &&
+             data.entryFee is int && data.entryFee >= 0 && data.entryFee <= 100000 &&
+             data.prizeText is string && data.prizeText.size() >= 1 && data.prizeText.size() <= 120 &&
+             data.rules is string && data.rules.size() <= 2000 &&
+             data.status in ['draft', 'open', 'closed', 'ongoing', 'completed', 'cancelled'] &&
+             data.approvedCount is int &&
+             data.approvedCount >= 0 &&
+             data.approvedCount <= data.maxTeams &&
+             data.pendingCount is int &&
+             data.pendingCount >= 0 &&
+             data.pendingCount <= 200 &&
+             data.registeredTeamsCount is int &&
+             data.registeredTeamsCount >= 0 &&
+             data.registeredTeamsCount <= 200 &&
+             data.approvedTeamNames is list &&
+             data.approvedTeamNames.size() <= data.maxTeams &&
+             (data.approvedTeamNames.size() == 0 || data.approvedTeamNames[0] is string) &&
+             (!('winnerTeamName' in data) || (data.winnerTeamName is string && data.winnerTeamName.size() <= 80)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isTournamentOwnerOrAdmin(turfId, ownerId) {
+      return isBootstrapAdmin() ||
+             (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+              (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
+               (ownerId == request.auth.uid &&
+                get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner' &&
+                exists(/databases/$(database)/documents/turfs/$(turfId)) &&
+                get(/databases/$(database)/documents/turfs/$(turfId)).data.ownerId == request.auth.uid &&
+                get(/databases/$(database)/documents/turfs/$(turfId)).data.verificationStatus == 'verified')));
+    }
+
+    function isValidTournamentUpdate(data) {
+      return data.turfName is string && data.turfName.size() <= 80 &&
+             data.turfArea is string && data.turfArea.size() <= 60 &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.bannerPhoto is string && data.bannerPhoto.size() <= 140000 &&
+             data.format in ['knockout', 'league', 'groups_knockout'] &&
+             (!('stage' in data) || data.stage in ['registration', 'league', 'groups', 'qualifiers_pending', 'knockout', 'completed']) &&
+             (!('groupCount' in data) || data.groupCount == null || data.groupCount in [1, 2, 4]) &&
+             (!('advancePerGroup' in data) || data.advancePerGroup == null || data.advancePerGroup in [1, 2, 3]) &&
+             (data.format != 'groups_knockout' ||
+              !('groupCount' in data) || data.groupCount == null ||
+              !('advancePerGroup' in data) || data.advancePerGroup == null ||
+              (data.groupCount * data.advancePerGroup) >= 2) &&
+             (!('groups' in data) || (data.groups is map && data.groups.size() <= 4)) &&
+             (!('groupQualifiers' in data) || (data.groupQualifiers is map && data.groupQualifiers.size() <= 4)) &&
+             isValidIsoDate(data.startDate) &&
+             isValidIsoDate(data.endDate) &&
+             isValidIsoDate(data.registrationDeadline) &&
+             data.maxTeams in [4, 8, 16] &&
+             data.entryFee is int && data.entryFee >= 0 && data.entryFee <= 100000 &&
+             data.prizeText is string && data.prizeText.size() <= 120 &&
+             data.rules is string && data.rules.size() <= 2000 &&
+             data.status in ['draft', 'open', 'closed', 'ongoing', 'completed', 'cancelled'] &&
+             data.approvedCount is int && data.approvedCount >= 0 && data.approvedCount <= data.maxTeams &&
+             data.pendingCount is int && data.pendingCount >= 0 && data.pendingCount <= 200 &&
+             data.registeredTeamsCount is int && data.registeredTeamsCount >= 0 && data.registeredTeamsCount <= 200 &&
+             data.approvedTeamNames is list && data.approvedTeamNames.size() <= data.maxTeams &&
+             (!('winnerTeamName' in data) || (data.winnerTeamName is string && data.winnerTeamName.size() <= 80)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidTournamentStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+             (prevStatus == 'draft' && nextStatus in ['open', 'cancelled']) ||
+             (prevStatus == 'open' && nextStatus in ['closed', 'ongoing', 'cancelled']) ||
+             (prevStatus == 'closed' && nextStatus in ['open', 'ongoing', 'cancelled']) ||
+             (prevStatus == 'ongoing' && nextStatus in ['completed', 'cancelled']);
+    }
+
+    function isValidOwnerTournamentUpdate() {
+      let prev = existing();
+      let next = incoming();
+      return next.keys().hasOnly(['ownerId', 'turfId', 'createdAt', 'name', 'bannerPhoto', 'format', 'stage', 'groupCount', 'advancePerGroup', 'groups', 'groupQualifiers', 'startDate', 'endDate', 'registrationDeadline', 'maxTeams', 'entryFee', 'prizeText', 'rules', 'status', 'approvedCount', 'pendingCount', 'registeredTeamsCount', 'approvedTeamNames', 'winnerTeamName', 'turfName', 'turfArea', 'updatedAt']) &&
+             isValidTournamentStatusTransition(prev.status, next.status) &&
+             (prev.status in ['draft', 'open', 'closed'] ||
+              (next.format == prev.format &&
+               ('groupCount' in next ? next.groupCount : null) == ('groupCount' in prev ? prev.groupCount : null) &&
+               ('advancePerGroup' in next ? next.advancePerGroup : null) == ('advancePerGroup' in prev ? prev.advancePerGroup : null))) &&
+             (!('stage' in prev) ||
+              !(prev.stage in ['knockout', 'completed']) ||
+              (('groups' in next ? next.groups : null) == ('groups' in prev ? prev.groups : null) &&
+               ('groupQualifiers' in next ? next.groupQualifiers : null) == ('groupQualifiers' in prev ? prev.groupQualifiers : null))) &&
+             ((prev.approvedCount == 0 && prev.pendingCount == 0 && prev.registeredTeamsCount == 0) ||
+              (next.entryFee == prev.entryFee && next.maxTeams == prev.maxTeams)) &&
+             isTournamentOwnerOrAdmin(prev.turfId, prev.ownerId) &&
+             isValidTournamentUpdate(next);
+    }
+
+    function effectiveMatchStage(data) {
+      return ('stage' in data && data.stage is string) ? data.stage : 'knockout';
+    }
+
+    function isNextMatchScheduledOrStarted(nextMatch) {
+      return nextMatch.status in ['live', 'completed'] ||
+             ('scheduledAtMillis' in nextMatch && nextMatch.scheduledAtMillis is int && nextMatch.scheduledAtMillis > 0);
+    }
+
+    function isMatchResultLockedByProgression(tournamentId, prevMatch) {
+      let tour = get(/databases/$(database)/documents/tournaments/$(tournamentId)).data;
+      let st = effectiveMatchStage(prevMatch);
+      return tour.status in ['completed', 'cancelled'] ||
+             (st == 'group' && 'stage' in tour && tour.stage in ['knockout', 'completed']) ||
+             (
+               st == 'knockout' &&
+               prevMatch.status == 'completed' &&
+               'nextMatchId' in prevMatch &&
+               prevMatch.nextMatchId is string &&
+               exists(/databases/$(database)/documents/tournaments/$(tournamentId)/matches/$(prevMatch.nextMatchId)) &&
+               isNextMatchScheduledOrStarted(
+                 get(/databases/$(database)/documents/tournaments/$(tournamentId)/matches/$(prevMatch.nextMatchId)).data
+               )
+             );
+    }
+
+    // Strict non-PII match schema (phone numbers are strictly excluded by hasOnly)
+    function isValidTournamentMatch(data) {
+      let st = effectiveMatchStage(data);
+      return data.keys().hasAll(['round', 'matchNumber', 'homeTeam', 'awayTeam', 'status', 'decidedOnPenalties', 'walkover', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['round', 'matchNumber', 'stage', 'group', 'matchday', 'homeTeam', 'awayTeam', 'status', 'scheduledAtMillis', 'durationMinutes', 'homeScore', 'awayScore', 'decidedOnPenalties', 'penaltyWinner', 'walkover', 'winner', 'nextMatchId', 'slot', 'createdAt', 'updatedAt']) &&
+             data.round is int && data.round >= 1 && data.round <= 15 &&
+             data.matchNumber is int && data.matchNumber >= 1 && data.matchNumber <= 120 &&
+             (!('stage' in data) || data.stage in ['knockout', 'league', 'group']) &&
+             (!('group' in data) || data.group == null || data.group in ['A', 'B', 'C', 'D']) &&
+             (!('matchday' in data) || data.matchday == null || (data.matchday is int && data.matchday >= 1 && data.matchday <= 15)) &&
+             data.homeTeam is string && data.homeTeam.size() <= 80 &&
+             data.awayTeam is string && data.awayTeam.size() <= 80 &&
+             data.status in ['scheduled', 'live', 'completed'] &&
+             (!('scheduledAtMillis' in data) || data.scheduledAtMillis == null || (data.scheduledAtMillis is int && data.scheduledAtMillis > 0)) &&
+             (!('durationMinutes' in data) || data.durationMinutes == null || (data.durationMinutes is int && data.durationMinutes >= 15 && data.durationMinutes <= 240)) &&
+             (!('homeScore' in data) || data.homeScore == null || (data.homeScore is int && data.homeScore >= 0 && data.homeScore <= 99)) &&
+             (!('awayScore' in data) || data.awayScore == null || (data.awayScore is int && data.awayScore >= 0 && data.awayScore <= 99)) &&
+             data.decidedOnPenalties is bool &&
+             (!('penaltyWinner' in data) || data.penaltyWinner == null || (data.penaltyWinner is string && data.penaltyWinner.size() <= 80)) &&
+             data.walkover is bool &&
+             (!('winner' in data) || data.winner == null || (data.winner is string && data.winner.size() <= 80)) &&
+             (!('nextMatchId' in data) || data.nextMatchId == null || isValidId(data.nextMatchId)) &&
+             (!('slot' in data) || data.slot == null || data.slot in ['home', 'away']) &&
+             (st == 'knockout' || (!data.decidedOnPenalties && (!('penaltyWinner' in data) || data.penaltyWinner == null))) &&
+             (!data.walkover || data.status != 'completed' ||
+              (data.homeScore == 3 && data.awayScore == 0 && data.winner == data.homeTeam) ||
+              (data.awayScore == 3 && data.homeScore == 0 && data.winner == data.awayTeam)) &&
+             (data.status != 'completed' ||
+              (st == 'knockout' &&
+               ('winner' in data && data.winner is string && data.winner.size() >= 1 && data.winner.size() <= 80) &&
+               (!data.decidedOnPenalties || ('penaltyWinner' in data && data.penaltyWinner is string && data.penaltyWinner.size() >= 1 && data.penaltyWinner.size() <= 80))) ||
+              (st in ['league', 'group'] &&
+               data.homeScore is int && data.awayScore is int &&
+               (data.homeScore == data.awayScore
+                 ? (!data.walkover && (!('winner' in data) || data.winner == null))
+                 : ('winner' in data && data.winner is string && data.winner.size() >= 1 && data.winner.size() <= 80)))) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTeamTournamentRegistration(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.tournamentId is string && isValidId(data.tournamentId) &&
+             data.turfId is string && isValidId(data.turfId) &&
+             data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 80 &&
+             data.captainName is string && data.captainName.size() >= 1 && data.captainName.size() <= 60 &&
+             data.captainPhone is string && data.captainPhone.size() >= 4 && data.captainPhone.size() <= 30 &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             data.paid is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidChallenge(data) {
+      return data.hostUserId is string && isValidId(data.hostUserId) &&
+             data.hostTeamName is string && data.hostTeamName.size() >= 1 && data.hostTeamName.size() <= 80 &&
+             data.hostCaptainName is string && data.hostCaptainName.size() >= 1 && data.hostCaptainName.size() <= 60 &&
+             data.hostTeamVerified is bool && data.hostTeamVerified == false &&
+             data.format in ['5-a-side', '7-a-side', '11-a-side'] &&
+             data.whereType in ['turf', 'area'] &&
+             data.area is string && data.area.size() >= 1 && data.area.size() <= 80 &&
+             data.turfVerified is bool &&
+             (!('turfId' in data) || (data.turfId is string && data.turfId.size() <= 128)) &&
+             (!('turfName' in data) || (data.turfName is string && data.turfName.size() <= 80)) &&
+             (!('latitude' in data) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+             (!('longitude' in data) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+             (!('pitchPricePerHour' in data) || (data.pitchPricePerHour is int && data.pitchPricePerHour >= 0 && data.pitchPricePerHour <= 50000)) &&
+             (
+               (data.whereType == 'turf' &&
+                data.turfVerified == true &&
+                'turfId' in data && isValidId(data.turfId) &&
+                'turfName' in data && data.turfName is string && data.turfName.size() >= 1 &&
+                'pitchPricePerHour' in data && data.pitchPricePerHour is int) ||
+               (data.whereType == 'area' &&
+                data.turfVerified == false &&
+                !('turfId' in data) &&
+                !('turfName' in data) &&
+                !('pitchPricePerHour' in data))
+             ) &&
+             data.feeRule in ['loser_pays', 'split', 'host_pays'] &&
+             data.scheduledAtMillis is int && data.scheduledAtMillis > 0 &&
+             data.scheduleLabel is string && data.scheduleLabel.size() >= 1 && data.scheduleLabel.size() <= 60 &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 240)) &&
+             data.status in ['open', 'accepted', 'completed', 'cancelled'] &&
+             (!('cancelledBy' in data) || data.cancelledBy == 'host') &&
+             (!('acceptedByUserId' in data) || (data.acceptedByUserId is string && isValidId(data.acceptedByUserId))) &&
+             (!('acceptedTeamName' in data) || (data.acceptedTeamName is string && data.acceptedTeamName.size() >= 1 && data.acceptedTeamName.size() <= 80)) &&
+             (!('acceptedCaptainName' in data) || (data.acceptedCaptainName is string && data.acceptedCaptainName.size() >= 1 && data.acceptedCaptainName.size() <= 60)) &&
+             (!('acceptedAt' in data) || (data.acceptedAt is timestamp && data.acceptedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidChallengeTurfMatch(data) {
+      let turfPath = /databases/$(database)/documents/turfs/$(data.turfId);
+      let turfDoc = get(turfPath).data;
+      return exists(turfPath) &&
+             turfDoc.verificationStatus == 'verified' &&
+             data.turfName == turfDoc.name &&
+             data.area == turfDoc.area &&
+             data.latitude == turfDoc.latitude &&
+             data.longitude == turfDoc.longitude &&
+             data.pitchPricePerHour == turfDoc.pricePerHour;
+    }
+
+    function isValidChallengeContact(data) {
+      return data.keys().hasAll(['userId', 'teamName', 'captainName', 'phone', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'teamName', 'captainName', 'phone', 'createdAt']) &&
+             data.userId is string && isValidId(data.userId) &&
+             data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 80 &&
+             data.captainName is string && data.captainName.size() >= 1 && data.captainName.size() <= 60 &&
+             data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 30 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function hasAtomicChallengeQuotaEntry(uid, challengeId, scheduledMs) {
+      let qPath = /databases/$(database)/documents/challenge_quotas/$(uid);
+      return existsAfter(qPath) &&
+             challengeId in getAfter(qPath).data.activeChallenges &&
+             getAfter(qPath).data.activeChallenges[challengeId] == scheduledMs;
+    }
+
+    function isValidAddedChallengeQuotaEntry(userId, challengeId, val) {
+      let cPath = /databases/$(database)/documents/challenges/$(challengeId);
+      return val is int &&
+             val > request.time.toMillis() &&
+             val <= request.time.toMillis() + 2592000000 &&
+             existsAfter(cPath) &&
+             getAfter(cPath).data.hostUserId == userId &&
+             getAfter(cPath).data.status == 'open' &&
+             getAfter(cPath).data.scheduledAtMillis == val;
+    }
+
+    function isChallengeQuotaSlotFreed(challengeId, storedScheduledMs) {
+      let cPath = /databases/$(database)/documents/challenges/$(challengeId);
+      return storedScheduledMs <= request.time.toMillis() ||
+             !exists(cPath) ||
+             get(cPath).data.status != 'open' ||
+             (existsAfter(cPath) && getAfter(cPath).data.status == 'cancelled');
+    }
+
+    function isValidChallengeQuotaUpdate(userId) {
+      let prev = existing().activeChallenges;
+      let next = incoming().activeChallenges;
+      let d = next.diff(prev);
+      let k = incoming().lastChallengeId;
+      let oldKeys = prev.keys();
+      return prev.size() <= 3 &&
+             d.changedKeys().size() == 0 &&
+             (
+               (d.addedKeys().size() == 0 && (k == 'none' || isValidId(k))) ||
+               (isValidId(k) &&
+                k in next &&
+                d.addedKeys().hasOnly([k]) &&
+                isValidAddedChallengeQuotaEntry(userId, k, next[k]))
+             ) &&
+             (oldKeys.size() < 1 || oldKeys[0] in next || isChallengeQuotaSlotFreed(oldKeys[0], prev[oldKeys[0]])) &&
+             (oldKeys.size() < 2 || oldKeys[1] in next || isChallengeQuotaSlotFreed(oldKeys[1], prev[oldKeys[1]])) &&
+             (oldKeys.size() < 3 || oldKeys[2] in next || isChallengeQuotaSlotFreed(oldKeys[2], prev[oldKeys[2]]));
     }
 
     function isValidPlayerFavorite(data) {
@@ -284,7 +919,7 @@ service cloud.firestore {
       allow create: if isValidId(turfId) &&
                        isSignedIn() &&
                        incoming().keys().hasAll(['ownerId', 'name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'verificationStatus', 'isOpen', 'createdAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'slotMinutes', 'photos', 'description', 'contactPhone', 'verificationStatus', 'isOpen', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'openingHours', 'slotMinutes', 'maxBookingMinutes', 'photos', 'description', 'contactPhone', 'verificationStatus', 'isOpen', 'createdAt', 'updatedAt']) &&
                        isValidTurfListing(incoming()) &&
                        (
                          isAdmin() ||
@@ -301,15 +936,39 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        (
                          (isAdmin() &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'isOpen', 'name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'slotMinutes', 'photos', 'description', 'contactPhone', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'isOpen', 'name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'openingHours', 'slotMinutes', 'maxBookingMinutes', 'photos', 'description', 'contactPhone', 'updatedAt'])) ||
                          (existing().ownerId == request.auth.uid &&
                           incoming().verificationStatus == existing().verificationStatus &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'slotMinutes', 'photos', 'description', 'contactPhone', 'isOpen', 'updatedAt']))
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'area', 'city', 'latitude', 'longitude', 'pricePerHour', 'primaryFormat', 'amenities', 'timeSlots', 'openTime', 'closeTime', 'openingHours', 'slotMinutes', 'maxBookingMinutes', 'photos', 'description', 'contactPhone', 'isOpen', 'updatedAt']))
                        );
 
       allow delete: if isValidId(turfId) &&
                        isSignedIn() &&
                        (existing().ownerId == request.auth.uid || isAdmin());
+
+      // --- PII-FREE FLEXIBLE BUSY RANGES PER DAY ---
+      match /day_schedules/{dateIso} {
+        allow list: if isSignedIn() &&
+                       (isTurfVerified(turfId) || isVerifiedOwnerOfTurf(turfId) || isAdmin());
+        allow get: if isValidIsoDate(dateIso) &&
+                      isSignedIn() &&
+                      (isTurfVerified(turfId) || isVerifiedOwnerOfTurf(turfId) || isAdmin());
+
+        allow create: if isValidIsoDate(dateIso) &&
+                         isSignedIn() &&
+                         isValidDayScheduleDoc(incoming(), dateIso) &&
+                         exists(/databases/$(database)/documents/turfs/$(turfId)) &&
+                         isValidDayScheduleCreate(turfId, dateIso);
+
+        allow update: if isValidIsoDate(dateIso) &&
+                         isSignedIn() &&
+                         isValidDayScheduleDoc(incoming(), dateIso) &&
+                         incoming().date == existing().date &&
+                         exists(/databases/$(database)/documents/turfs/$(turfId)) &&
+                         isValidDayScheduleUpdate(turfId, dateIso);
+
+        allow delete: if isValidIsoDate(dateIso) && isAdmin();
+      }
 
       match /slots/{slotId} {
         allow list: if isSignedIn() &&
@@ -353,13 +1012,16 @@ service cloud.firestore {
 
         allow create: if isValidId(bookingId) &&
                          incoming().keys().hasAll(['source', 'customerName', 'phone', 'startTime', 'endTime', 'hours', 'totalPrice', 'paymentMethod', 'paid', 'turfId', 'ownerId', 'status', 'createdAt']) &&
-                         incoming().keys().hasOnly(['source', 'customerName', 'phone', 'date', 'startTime', 'endTime', 'hours', 'totalPrice', 'paymentMethod', 'paid', 'slotId', 'slotIds', 'turfId', 'ownerId', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['source', 'customerName', 'phone', 'date', 'startTime', 'endTime', 'hours', 'totalPrice', 'paymentMethod', 'paid', 'slotId', 'slotIds', 'rangeId', 'playerUserId', 'startAtMillis', 'endAtMillis', 'originalStartAtMillis', 'durationMinutes', 'wasDelayed', 'delayReason', 'cancelledBy', 'cancelReason', 'turfId', 'ownerId', 'status', 'createdAt', 'updatedAt']) &&
                          isValidTurfVenueBooking(incoming(), turfId) &&
                          (
                            isAdmin() ||
                            (isVerifiedOwnerOfTurf(turfId) &&
                             incoming().ownerId == request.auth.uid &&
-                            incoming().source == 'walk_in')
+                            incoming().source == 'walk_in') ||
+                           (isSignedIn() &&
+                            exists(/databases/$(database)/documents/turfs/$(turfId)) &&
+                            isValidAtomicPlayerVenueBookingCreate(turfId, bookingId))
                          );
 
         allow update: if isValidId(bookingId) &&
@@ -368,11 +1030,320 @@ service cloud.firestore {
                          incoming().ownerId == existing().ownerId &&
                          incoming().source == existing().source &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'customerName', 'phone', 'totalPrice', 'paymentMethod', 'paid', 'updatedAt']) &&
-                         (isVerifiedOwnerOfTurf(turfId) || isAdmin());
+                         (
+                           (
+                             (isVerifiedOwnerOfTurf(turfId) || isAdmin()) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'customerName', 'phone', 'startTime', 'endTime', 'hours', 'slotId', 'slotIds', 'rangeId', 'startAtMillis', 'endAtMillis', 'originalStartAtMillis', 'durationMinutes', 'wasDelayed', 'delayReason', 'cancelledBy', 'cancelReason', 'totalPrice', 'paymentMethod', 'paid', 'updatedAt'])
+                           ) ||
+                           (
+                             isSignedIn() &&
+                             existing().source == 'player' &&
+                             'playerUserId' in existing() &&
+                             existing().playerUserId == request.auth.uid &&
+                             existing().status == 'confirmed' &&
+                             incoming().status == 'cancelled' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledBy', 'cancelReason', 'updatedAt'])
+                           )
+                         );
 
         allow delete: if isValidId(bookingId) && isAdmin();
       }
+    }
+
+    // --- TOURNAMENTS COLLECTION (SINGLE SOURCE OF TRUTH) ---
+    match /tournaments/{tournamentId} {
+      // Players query status in ['open', 'ongoing', 'completed']; owners query ownerId == uid
+      allow list: if isSignedIn() &&
+                     (resource.data.status in ['open', 'ongoing', 'completed'] ||
+                      resource.data.ownerId == request.auth.uid ||
+                      isBootstrapAdmin());
+
+      allow get: if isValidId(tournamentId) &&
+                    isSignedIn() &&
+                    (existing().status in ['open', 'ongoing', 'completed'] ||
+                     existing().ownerId == request.auth.uid ||
+                     isAdmin());
+
+      // Only a VERIFIED owner of a VERIFIED turf can create a tournament linked to their turfId & ownerId
+      allow create: if isValidId(tournamentId) &&
+                       isSignedIn() &&
+                       incoming().keys().hasAll(['ownerId', 'turfId', 'turfName', 'turfArea', 'name', 'bannerPhoto', 'format', 'startDate', 'endDate', 'registrationDeadline', 'maxTeams', 'entryFee', 'prizeText', 'rules', 'status', 'approvedCount', 'pendingCount', 'registeredTeamsCount', 'approvedTeamNames', 'createdAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'turfId', 'turfName', 'turfArea', 'name', 'bannerPhoto', 'format', 'stage', 'groupCount', 'advancePerGroup', 'groups', 'groupQualifiers', 'startDate', 'endDate', 'registrationDeadline', 'maxTeams', 'entryFee', 'prizeText', 'rules', 'status', 'approvedCount', 'pendingCount', 'registeredTeamsCount', 'approvedTeamNames', 'winnerTeamName', 'createdAt', 'updatedAt']) &&
+                       isValidTournament(incoming()) &&
+                       isVerifiedOwnerOfTurf(incoming().turfId) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().format in ['knockout', 'league', 'groups_knockout'] &&
+                       incoming().status in ['draft', 'open'] &&
+                       incoming().approvedCount == 0 &&
+                       incoming().pendingCount == 0 &&
+                       incoming().registeredTeamsCount == 0 &&
+                       incoming().approvedTeamNames.size() == 0;
+
+      // Owner can publish/manage/edit (entryFee & maxTeams locked once any team has registered; format/setup locked once fixtures start).
+      // Signed-in player can increment pendingCount by +1 only while open, before registrationDeadline, and approvedCount < maxTeams, alongside creating their own registration doc.
+      allow update: if isValidId(tournamentId) &&
+                       isSignedIn() &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().turfId == existing().turfId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         isValidOwnerTournamentUpdate() ||
+                         (
+                           existing().status == 'open' &&
+                           incoming().pendingCount is int &&
+                           incoming().pendingCount == existing().pendingCount + 1 &&
+                           incoming().pendingCount <= 200 &&
+                           (!('updatedAt' in incoming()) || (incoming().updatedAt is timestamp && incoming().updatedAt <= request.time)) &&
+                           existing().approvedCount < existing().maxTeams &&
+                           isBeforeOrOnDeadlineGmt(existing().registrationDeadline) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['pendingCount', 'updatedAt']) &&
+                           !exists(/databases/$(database)/documents/tournaments/$(tournamentId)/registrations/$(request.auth.uid)) &&
+                           existsAfter(/databases/$(database)/documents/tournaments/$(tournamentId)/registrations/$(request.auth.uid))
+                         )
+                       );
+
+      allow delete: if isValidId(tournamentId) &&
+                       (isAdmin() ||
+                        (isVerifiedOwnerOfTurf(existing().turfId) &&
+                         existing().ownerId == request.auth.uid &&
+                         existing().status == 'draft' &&
+                         existing().approvedCount == 0 &&
+                         existing().pendingCount == 0 &&
+                         existing().registeredTeamsCount == 0));
+
+      match /registrations/{registrationId} {
+        // Captain phones stay private to the tournament owner, admin, or the registering player themselves
+        allow list: if isSignedIn() &&
+                       (isVerifiedOwnerOfTournament(tournamentId) ||
+                        resource.data.userId == request.auth.uid ||
+                        isBootstrapAdmin());
+
+        allow get: if isValidId(registrationId) &&
+                      isSignedIn() &&
+                      (isVerifiedOwnerOfTournament(tournamentId) ||
+                       registrationId == request.auth.uid ||
+                       (resource != null && existing().userId == request.auth.uid) ||
+                       isAdmin());
+
+        allow create: if isValidId(registrationId) &&
+                         isSignedIn() &&
+                         registrationId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'tournamentId', 'turfId', 'ownerId', 'teamName', 'captainName', 'captainPhone', 'status', 'paid', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'tournamentId', 'turfId', 'ownerId', 'teamName', 'captainName', 'captainPhone', 'status', 'paid', 'createdAt', 'updatedAt']) &&
+                         isValidTeamTournamentRegistration(incoming()) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().tournamentId == tournamentId &&
+                         incoming().status == 'pending' &&
+                         incoming().paid == false &&
+                         exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+                         get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.status == 'open' &&
+                         isBeforeOrOnDeadlineGmt(get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.registrationDeadline) &&
+                         get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.approvedCount < get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.maxTeams &&
+                         getAfter(/databases/$(database)/documents/tournaments/$(tournamentId)).data.pendingCount == get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.pendingCount + 1 &&
+                         incoming().turfId == get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.turfId &&
+                         incoming().ownerId == get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.ownerId;
+
+        // Verified owner (or admin) can Approve / Reject / toggle Paid
+        allow update: if isValidId(registrationId) &&
+                         isValidTeamTournamentRegistration(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().tournamentId == existing().tournamentId &&
+                         incoming().turfId == existing().turfId &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paid', 'updatedAt']) &&
+                         (isVerifiedOwnerOfTournament(tournamentId) || isAdmin());
+
+        allow delete: if isValidId(registrationId) && isAdmin();
+      }
+
+      // --- PUBLIC TOURNAMENT MATCHES (NO PHONES; OWNER-WRITABLE ONLY WITH RESULT LOCKS) ---
+      match /matches/{matchId} {
+        allow list: if isSignedIn() &&
+                       exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+                       (get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.status in ['open', 'ongoing', 'completed'] ||
+                        isVerifiedOwnerOfTournament(tournamentId) ||
+                        isAdmin());
+
+        allow get: if isValidId(matchId) &&
+                      isSignedIn() &&
+                      exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+                      (get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.status in ['open', 'ongoing', 'completed'] ||
+                       isVerifiedOwnerOfTournament(tournamentId) ||
+                       isAdmin());
+
+        allow create: if isValidId(matchId) &&
+                         isSignedIn() &&
+                         (isVerifiedOwnerOfTournament(tournamentId) || isAdmin()) &&
+                         exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+                         !(get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.status in ['completed', 'cancelled']) &&
+                         (effectiveMatchStage(incoming()) != 'group' ||
+                          !('stage' in get(/databases/$(database)/documents/tournaments/$(tournamentId)).data) ||
+                          !(get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.stage in ['knockout', 'completed'])) &&
+                         isValidTournamentMatch(incoming());
+
+        allow update: if isValidId(matchId) &&
+                         isSignedIn() &&
+                         (isVerifiedOwnerOfTournament(tournamentId) || isAdmin()) &&
+                         isValidTournamentMatch(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         effectiveMatchStage(incoming()) == effectiveMatchStage(existing()) &&
+                         !isMatchResultLockedByProgression(tournamentId, existing());
+
+        allow delete: if isValidId(matchId) &&
+                         isSignedIn() &&
+                         (isVerifiedOwnerOfTournament(tournamentId) || isAdmin()) &&
+                         !isMatchResultLockedByProgression(tournamentId, existing());
+      }
+    }
+
+    // --- SHARED MATCH CHALLENGES (PUBLIC METADATA ONLY; NO PHONES) ---
+    match /challenges/{challengeId} {
+      // Feed queries status in ['open', 'accepted']; host & accepting captain can query/view their own completed/cancelled challenges too
+      allow list: if isSignedIn() &&
+                     (resource.data.status in ['open', 'accepted'] ||
+                      resource.data.hostUserId == request.auth.uid ||
+                      resource.data.acceptedByUserId == request.auth.uid ||
+                      isBootstrapAdmin());
+
+      allow get: if isValidId(challengeId) &&
+                    isSignedIn() &&
+                    (existing().status in ['open', 'accepted'] ||
+                     existing().hostUserId == request.auth.uid ||
+                     existing().acceptedByUserId == request.auth.uid ||
+                     isAdmin());
+
+      // Create: strictly future scheduledAtMillis within 30 days, server-verified turf data, atomic private host contact & quota (max 3)
+      allow create: if isValidId(challengeId) &&
+                       isSignedIn() &&
+                       incoming().keys().hasAll(['hostUserId', 'hostTeamName', 'hostCaptainName', 'hostTeamVerified', 'format', 'whereType', 'area', 'turfVerified', 'feeRule', 'scheduledAtMillis', 'scheduleLabel', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['hostUserId', 'hostTeamName', 'hostCaptainName', 'hostTeamVerified', 'format', 'whereType', 'turfId', 'turfName', 'turfVerified', 'area', 'latitude', 'longitude', 'pitchPricePerHour', 'feeRule', 'scheduledAtMillis', 'scheduleLabel', 'note', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidChallenge(incoming()) &&
+                       incoming().hostUserId == request.auth.uid &&
+                       incoming().status == 'open' &&
+                       incoming().scheduledAtMillis > request.time.toMillis() &&
+                       incoming().scheduledAtMillis <= request.time.toMillis() + 2592000000 &&
+                       (incoming().whereType != 'turf' || isValidChallengeTurfMatch(incoming())) &&
+                       existsAfter(/databases/$(database)/documents/challenges/$(challengeId)/contacts/host) &&
+                       getAfter(/databases/$(database)/documents/challenges/$(challengeId)/contacts/host).data.userId == request.auth.uid &&
+                       hasAtomicChallengeQuotaEntry(request.auth.uid, challengeId, incoming().scheduledAtMillis);
+
+      allow update: if isValidId(challengeId) &&
+                       isSignedIn() &&
+                       isValidChallenge(incoming()) &&
+                       incoming().hostUserId == existing().hostUserId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Another player accepts an open future challenge atomically with their private contact doc
+                         (
+                           existing().status == 'open' &&
+                           incoming().status == 'accepted' &&
+                           request.auth.uid != existing().hostUserId &&
+                           existing().scheduledAtMillis > request.time.toMillis() &&
+                           incoming().acceptedByUserId == request.auth.uid &&
+                           'acceptedTeamName' in incoming() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUserId', 'acceptedTeamName', 'acceptedCaptainName', 'acceptedAt', 'updatedAt']) &&
+                           existsAfter(/databases/$(database)/documents/challenges/$(challengeId)/contacts/accepted) &&
+                           getAfter(/databases/$(database)/documents/challenges/$(challengeId)/contacts/accepted).data.userId == request.auth.uid
+                         ) ||
+                         // Action 2: Host cancels an open challenge (frees quota in same batch) OR cancels an accepted challenge
+                         (
+                           existing().hostUserId == request.auth.uid &&
+                           existing().status in ['open', 'accepted'] &&
+                           incoming().status == 'cancelled' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledBy', 'updatedAt']) &&
+                           'cancelledBy' in incoming() &&
+                           incoming().cancelledBy == 'host' &&
+                           (
+                             existing().status != 'open' ||
+                             !existsAfter(/databases/$(database)/documents/challenge_quotas/$(request.auth.uid)) ||
+                             !(challengeId in getAfter(/databases/$(database)/documents/challenge_quotas/$(request.auth.uid)).data.activeChallenges)
+                           )
+                         ) ||
+                         // Action 3: Either captain marks an accepted challenge completed after kickoff time has passed
+                         (
+                           existing().status == 'accepted' &&
+                           incoming().status == 'completed' &&
+                           (request.auth.uid == existing().hostUserId ||
+                            ('acceptedByUserId' in existing() && request.auth.uid == existing().acceptedByUserId)) &&
+                           existing().scheduledAtMillis <= request.time.toMillis() &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isValidId(challengeId) && isAdmin();
+
+      // --- PRIVATE CAPTAIN PHONE SUBCOLLECTION ---
+      match /contacts/{contactId} {
+        allow list: if false;
+
+        allow get: if isValidId(challengeId) &&
+                      contactId in ['host', 'accepted'] &&
+                      isSignedIn() &&
+                      exists(/databases/$(database)/documents/challenges/$(challengeId)) &&
+                      (
+                        get(/databases/$(database)/documents/challenges/$(challengeId)).data.hostUserId == request.auth.uid ||
+                        (get(/databases/$(database)/documents/challenges/$(challengeId)).data.status in ['accepted', 'completed'] &&
+                         'acceptedByUserId' in get(/databases/$(database)/documents/challenges/$(challengeId)).data &&
+                         get(/databases/$(database)/documents/challenges/$(challengeId)).data.acceptedByUserId == request.auth.uid) ||
+                        isAdmin()
+                      );
+
+        allow create: if isValidId(challengeId) &&
+                         contactId in ['host', 'accepted'] &&
+                         isSignedIn() &&
+                         isValidChallengeContact(incoming()) &&
+                         incoming().userId == request.auth.uid &&
+                         (
+                           (
+                             contactId == 'host' &&
+                             existsAfter(/databases/$(database)/documents/challenges/$(challengeId)) &&
+                             getAfter(/databases/$(database)/documents/challenges/$(challengeId)).data.hostUserId == request.auth.uid &&
+                             getAfter(/databases/$(database)/documents/challenges/$(challengeId)).data.status == 'open'
+                           ) ||
+                           (
+                             contactId == 'accepted' &&
+                             exists(/databases/$(database)/documents/challenges/$(challengeId)) &&
+                             get(/databases/$(database)/documents/challenges/$(challengeId)).data.status == 'open' &&
+                             get(/databases/$(database)/documents/challenges/$(challengeId)).data.hostUserId != request.auth.uid &&
+                             existsAfter(/databases/$(database)/documents/challenges/$(challengeId)) &&
+                             getAfter(/databases/$(database)/documents/challenges/$(challengeId)).data.status == 'accepted' &&
+                             getAfter(/databases/$(database)/documents/challenges/$(challengeId)).data.acceptedByUserId == request.auth.uid
+                           )
+                         );
+
+        allow update, delete: if false;
+      }
+    }
+
+    // --- CHALLENGE QUOTA COLLECTION (MAX 3 OPEN CHALLENGES PER PLAYER) ---
+    match /challenge_quotas/{userId} {
+      allow list: if false;
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll(['activeChallenges', 'lastChallengeId', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['activeChallenges', 'lastChallengeId', 'updatedAt']) &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidId(incoming().lastChallengeId) &&
+                       incoming().activeChallenges is map &&
+                       incoming().activeChallenges.size() == 1 &&
+                       incoming().activeChallenges.keys().hasOnly([incoming().lastChallengeId]) &&
+                       isValidAddedChallengeQuotaEntry(userId, incoming().lastChallengeId, incoming().activeChallenges[incoming().lastChallengeId]);
+
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll(['activeChallenges', 'lastChallengeId', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['activeChallenges', 'lastChallengeId', 'updatedAt']) &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().activeChallenges is map &&
+                       incoming().activeChallenges.size() <= 3 &&
+                       isValidChallengeQuotaUpdate(userId);
+
+      allow delete: if false;
     }
 
     // --- USERS COLLECTION & SUBCOLLECTIONS ---
@@ -419,21 +1390,81 @@ service cloud.firestore {
 
         allow create: if isValidId(bookingId) &&
                          isOwner(userId) &&
+                         incoming().userId == request.auth.uid &&
                          incoming().keys().hasAll(['userId', 'turfId', 'turfName', 'turfLocation', 'pricePerHour', 'dateLabel', 'timeSlot', 'pitchFormat', 'status', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'turfId', 'turfName', 'turfLocation', 'pricePerHour', 'dateLabel', 'timeSlot', 'pitchFormat', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'turfId', 'turfName', 'turfLocation', 'pricePerHour', 'totalPrice', 'dateLabel', 'dateIso', 'timeSlot', 'startAtMillis', 'endAtMillis', 'originalStartAtMillis', 'durationMinutes', 'rangeId', 'wasDelayed', 'delayReason', 'cancelledBy', 'cancelReason', 'pitchFormat', 'status', 'createdAt', 'updatedAt']) &&
                          incoming().status == 'confirmed' &&
-                         isValidTurfBooking(incoming());
+                         isValidTurfBooking(incoming()) &&
+                         (!('rangeId' in incoming()) || hasAtomicBookingQuotaEntry(userId, incoming().rangeId, incoming().endAtMillis));
 
         allow update: if isValidId(bookingId) &&
-                         isOwner(userId) &&
+                         isSignedIn() &&
                          isValidTurfBooking(incoming()) &&
-                         existing().status != 'cancelled' &&
                          incoming().userId == existing().userId &&
                          incoming().turfId == existing().turfId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'dateLabel', 'timeSlot', 'updatedAt']);
+                         (
+                           (
+                             isOwner(userId) &&
+                             existing().status == 'confirmed' &&
+                             incoming().status in ['confirmed', 'cancelled'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledBy', 'cancelReason', 'dateLabel', 'timeSlot', 'updatedAt']) &&
+                             (
+                               incoming().status != 'cancelled' ||
+                               !('rangeId' in existing()) ||
+                               !('dateIso' in existing()) ||
+                               (
+                                 existsAfter(/databases/$(database)/documents/turfs/$(existing().turfId)/day_schedules/$(existing().dateIso)) &&
+                                 getAfter(/databases/$(database)/documents/turfs/$(existing().turfId)/day_schedules/$(existing().dateIso)).data.ranges[existing().rangeId].status == 'cancelled' &&
+                                 (!existsAfter(/databases/$(database)/documents/users/$(userId)/quotas/bookings) ||
+                                  !(existing().rangeId in getAfter(/databases/$(database)/documents/users/$(userId)/quotas/bookings).data.activeBookings))
+                               )
+                             )
+                           ) ||
+                           (
+                             (isVerifiedOwnerOfTurf(existing().turfId) || isAdmin()) &&
+                             existing().status == 'confirmed' &&
+                             (
+                               (incoming().status == existing().status &&
+                                incoming().diff(existing()).affectedKeys().hasOnly(['timeSlot', 'startAtMillis', 'endAtMillis', 'originalStartAtMillis', 'wasDelayed', 'delayReason', 'updatedAt'])) ||
+                               (incoming().status in ['cancelled', 'no_show'] &&
+                                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledBy', 'cancelReason', 'updatedAt']))
+                             )
+                           )
+                         );
 
-        allow delete: if isValidId(bookingId) && isOwner(userId);
+        allow delete: if isValidId(bookingId) &&
+                         isOwner(userId) &&
+                         (existing().status != 'confirmed' || !('endAtMillis' in existing()) || existing().endAtMillis <= request.time.toMillis());
+      }
+
+      match /quotas/{quotaId} {
+        allow list: if false;
+        allow get: if isValidId(quotaId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isOwner(userId) &&
+                         quotaId == 'bookings' &&
+                         incoming().keys().hasAll(['activeBookings', 'lastBookingId', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['activeBookings', 'lastBookingId', 'updatedAt']) &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         isValidId(incoming().lastBookingId) &&
+                         incoming().activeBookings is map &&
+                         incoming().activeBookings.size() == 1 &&
+                         incoming().activeBookings.keys().hasOnly([incoming().lastBookingId]) &&
+                         isValidAddedBookingQuotaEntry(userId, incoming().lastBookingId, incoming().activeBookings[incoming().lastBookingId]);
+
+        allow update: if isOwner(userId) &&
+                         quotaId == 'bookings' &&
+                         incoming().keys().hasAll(['activeBookings', 'lastBookingId', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['activeBookings', 'lastBookingId', 'updatedAt']) &&
+                         incoming().updatedAt is timestamp &&
+                         incoming().updatedAt <= request.time &&
+                         incoming().activeBookings is map &&
+                         incoming().activeBookings.size() <= 2 &&
+                         isValidBookingQuotaUpdate(userId);
+
+        allow delete: if false;
       }
 
       match /registrations/{registrationId} {
@@ -457,31 +1488,6 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'teamName', 'updatedAt']);
 
         allow delete: if isValidId(registrationId) && isOwner(userId);
-      }
-
-      match /challenges/{challengeId} {
-        allow list: if isOwner(userId);
-        allow get: if isValidId(challengeId) && isOwner(userId);
-
-        allow create: if isValidId(challengeId) &&
-                         isOwner(userId) &&
-                         incoming().keys().hasAll(['userId', 'hostTeamName', 'opponentName', 'turfName', 'stakeLabel', 'format', 'scheduleLabel', 'playersCount', 'maxPlayers', 'isCreatedByUser', 'status', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'hostTeamName', 'opponentName', 'turfName', 'stakeLabel', 'format', 'scheduleLabel', 'playersCount', 'maxPlayers', 'isCreatedByUser', 'status', 'createdAt', 'updatedAt']) &&
-                         incoming().status in ['open', 'accepted'] &&
-                         isValidMatchChallenge(incoming());
-
-        allow update: if isValidId(challengeId) &&
-                         isOwner(userId) &&
-                         isValidMatchChallenge(incoming()) &&
-                         existing().status != 'completed' &&
-                         incoming().userId == existing().userId &&
-                         incoming().createdAt == existing().createdAt &&
-                         (
-                           (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'playersCount', 'opponentName', 'updatedAt'])) ||
-                           (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
-                         );
-
-        allow delete: if isValidId(challengeId) && isOwner(userId);
       }
 
       match /favorites/{favoriteId} {

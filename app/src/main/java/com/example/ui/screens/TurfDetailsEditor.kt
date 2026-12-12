@@ -84,8 +84,11 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.catalog.GambianFootballCatalog
 import com.example.data.catalog.GambianSlotTimeHelper
 import com.example.data.catalog.TurfPhotoCompressor
+import com.example.data.remote.AppErrorMapper
+import com.example.ui.components.MapTileConfig
 import com.example.ui.theme.CrimsonGlow
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.ObsidianBlack
@@ -158,8 +161,14 @@ fun TurfDetailsFormContent(
 
   var turfName by remember(initialTurfName) { mutableStateOf(initialTurfName) }
   var address by remember(initialAddress) { mutableStateOf(initialAddress) }
-  var latitude by remember(initialLatitude) { mutableDoubleStateOf(initialLatitude) }
-  var longitude by remember(initialLongitude) { mutableDoubleStateOf(initialLongitude) }
+  val resolvedDefaultLat =
+    if (GambianFootballCatalog.hasValidCoordinates(initialLatitude, initialLongitude)) initialLatitude
+    else GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.latitude
+  val resolvedDefaultLon =
+    if (GambianFootballCatalog.hasValidCoordinates(initialLatitude, initialLongitude)) initialLongitude
+    else GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.longitude
+  var latitude by remember(initialLatitude, initialLongitude) { mutableDoubleStateOf(resolvedDefaultLat) }
+  var longitude by remember(initialLatitude, initialLongitude) { mutableDoubleStateOf(resolvedDefaultLon) }
   var hasExplicitPin by remember { mutableStateOf(false) }
   var priceInput by remember(initialPricePerHour) {
     mutableStateOf(if (initialPricePerHour > 0L) initialPricePerHour.toString() else "450")
@@ -198,16 +207,25 @@ fun TurfDetailsFormContent(
       if (uris.isEmpty()) return@rememberLauncherForActivityResult
       scope.launch {
         isCompressingPhotos = true
-        val remaining = (6 - photos.size).coerceAtLeast(0)
-        val compressed = mutableListOf<String>()
-        for (uri in uris.take(remaining)) {
-          val encoded = TurfPhotoCompressor.compressUriToDataUri(context, uri)
-          if (encoded != null) {
-            compressed += encoded
+        localError = null
+        try {
+          val remaining = (6 - photos.size).coerceAtLeast(0)
+          val compressed = mutableListOf<String>()
+          var firstFailure: Throwable? = null
+          for (uri in uris.take(remaining)) {
+            TurfPhotoCompressor.compressUriToDataUriResult(context, uri)
+              .onSuccess { encoded -> compressed += encoded }
+              .onFailure { err -> if (firstFailure == null) firstFailure = err }
           }
+          if (compressed.isNotEmpty()) {
+            photos = (photos + compressed).take(6)
+          }
+          if (firstFailure != null) {
+            localError = AppErrorMapper.toUserMessage(firstFailure, "TurfPhotos", "compressImage")
+          }
+        } finally {
+          isCompressingPhotos = false
         }
-        photos = (photos + compressed).take(6)
-        isCompressingPhotos = false
       }
     }
 
@@ -232,20 +250,16 @@ fun TurfDetailsFormContent(
     extraBeforeError()
 
     val shownError = localError ?: externalErrorMessage
-    if (shownError != null) {
-      Surface(
-        color = CrimsonRed.copy(alpha = 0.16f),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.55f)),
-        modifier = Modifier.fillMaxWidth().testTag("turf_details_error_banner"),
-      ) {
-        Text(
-          text = shownError,
-          color = TextPrimary,
-          style = MaterialTheme.typography.bodyMedium,
-          modifier = Modifier.padding(12.dp),
-        )
-      }
+    if (!shownError.isNullOrBlank()) {
+      Text(
+        text = shownError,
+        color = Color(0xFFFCA5A5),
+        style = MaterialTheme.typography.bodySmall,
+        modifier =
+          Modifier.fillMaxWidth()
+            .padding(top = 2.dp)
+            .testTag("turf_details_error_banner"),
+      )
     }
 
     // Turf Name *
@@ -892,12 +906,7 @@ fun PinOnMapDialog(
                   addOnDidFailLoadingMapListener {
                     getMapAsync { m ->
                       if (m.style == null) {
-                        m.setStyle(
-                          Style.Builder()
-                            .fromJson(
-                              """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#0A0A0E"}}]}"""
-                            )
-                        )
+                        m.setStyle(Style.Builder().fromJson(MapTileConfig.FALLBACK_OBSIDIAN_STYLE_JSON))
                       }
                     }
                   }
@@ -909,8 +918,7 @@ fun PinOnMapDialog(
                         .target(LatLng(initialLatitude, initialLongitude))
                         .zoom(14.5)
                         .build()
-                    m.setStyle(Style.Builder().fromUri("https://tiles.openfreemap.org/styles/dark")) {
-                      style ->
+                    m.setStyle(Style.Builder().fromUri(MapTileConfig.DARK_STYLE_URL)) { style ->
                       style.layers.forEach { layer ->
                         when (layer) {
                           is BackgroundLayer ->

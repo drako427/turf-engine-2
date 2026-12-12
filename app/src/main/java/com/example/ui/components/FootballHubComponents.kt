@@ -228,18 +228,28 @@ fun TurfCompactCard(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-          Icon(
-            imageVector = Icons.Filled.Star,
-            contentDescription = null,
-            tint = GoldTrophy,
-            modifier = Modifier.size(14.dp),
-          )
-          Spacer(modifier = Modifier.width(4.dp))
-          Text(
-            text = "${turf.rating} (${turf.reviewCountLabel})",
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-            color = TextSecondary,
-          )
+          if (turf.rating > 0.0 && !turf.reviewCountLabel.equals("Verified venue", ignoreCase = true)) {
+            Icon(
+              imageVector = Icons.Filled.Star,
+              contentDescription = null,
+              tint = GoldTrophy,
+              modifier = Modifier.size(14.dp),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = "${turf.rating} (${turf.reviewCountLabel})",
+              style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+              color = TextSecondary,
+            )
+          } else {
+            VerifiedBadge(tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+              text = "Verified venue",
+              style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+              color = TextSecondary,
+            )
+          }
         }
         Spacer(modifier = Modifier.height(2.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -281,7 +291,7 @@ fun TurfCompactCard(
 
 enum class HubTab(val label: String, val tag: String) {
   HOME("Home", "tab_home"),
-  COMPETITIONS("Competitions", "tab_competitions"),
+  COMPETITIONS("Tournaments", "tab_tournaments"),
   PLAY("Play", "tab_play"),
   TEAMS("Teams", "tab_teams"),
   PROFILE("Profile", "tab_profile"),

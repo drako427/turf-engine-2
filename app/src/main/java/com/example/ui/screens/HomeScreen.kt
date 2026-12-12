@@ -99,14 +99,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.data.catalog.DayOpenPhase
 import com.example.data.catalog.GambianFootballCatalog
 import com.example.data.catalog.GambianSlotTimeHelper
 import com.example.data.catalog.LiveTurfBadgeState
+import com.example.data.catalog.ServerClock
 import com.example.data.catalog.TurfLiveStatusInfo
 import com.example.data.catalog.TurfPhotoCompressor
 import com.example.data.model.GeoPoint
+import com.example.data.model.TurfDaySchedule
 import com.example.data.model.TurfListing
 import com.example.data.model.TurfSlot
+import com.example.data.model.TurfTournament
 import com.example.ui.components.VerifiedBadge
 import com.example.ui.theme.CrimsonRed
 import com.example.ui.theme.GoldTrophy
@@ -139,7 +143,8 @@ private val VerifiedBlue = Color(0xFF38BDF8)
 @Composable
 fun HomeScreen(
   verifiedListingsState: UiState<List<TurfListing>>,
-  todaySlotsByTurf: Map<String, List<TurfSlot>>,
+  todaySchedulesByTurf: Map<String, TurfDaySchedule?> = emptyMap(),
+  publicTournaments: List<TurfTournament> = emptyList(),
   favoriteTurfIds: Set<String>,
   selectedCity: String,
   unreadNotificationsCount: Int,
@@ -153,6 +158,7 @@ fun HomeScreen(
   onPrefetchFreeNowSlots: (List<TurfListing>) -> Unit,
   onRefresh: (Set<String>) -> Unit,
   onOpenCompetitions: () -> Unit,
+  onOpenTournamentDetail: (TurfTournament) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -202,12 +208,12 @@ fun HomeScreen(
     fetchDeviceLocationIfPermitted()
   }
 
-  // Single 1-second ticker for all visible "In use" countdowns
-  var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  // Single 1-second ticker for all visible "In use" countdowns (server-calibrated)
+  var nowMillis by remember { mutableLongStateOf(ServerClock.nowMillis()) }
   LaunchedEffect(Unit) {
     while (true) {
       delay(1000L)
-      nowMillis = System.currentTimeMillis()
+      nowMillis = ServerClock.nowMillis()
     }
   }
 
@@ -239,19 +245,40 @@ fun HomeScreen(
       }
     }
 
+  val todayIso = remember(nowMillis / 60_000L) { GambianSlotTimeHelper.todayIsoDateGmt(nowMillis) }
   val liveStatusByTurfId =
-    remember(allVerifiedListings, todaySlotsByTurf, nowMillis) {
+    remember(allVerifiedListings, todaySchedulesByTurf, todayIso, nowMillis) {
       allVerifiedListings.associate { turf ->
         turf.id to
-          GambianSlotTimeHelper.computeLiveStatusForTurf(
-            openTimeRaw = turf.effectiveOpenTime(),
-            closeTimeRaw = turf.effectiveCloseTime(),
-            slotMinutesRaw = turf.effectiveSlotMinutes(),
-            isOpen = turf.isOpen,
-            todaySlots = todaySlotsByTurf[turf.id].orEmpty(),
+          GambianSlotTimeHelper.computeLiveStatusFromSchedule(
+            openingHours = turf.effectiveOpeningHours(),
+            isOpen = true,
+            dateIso = todayIso,
+            daySchedule = todaySchedulesByTurf[turf.id],
+            fallbackTodaySlots = emptyList(),
             nowMillis = nowMillis,
           )
       }
+    }
+
+  val activeTournamentByTurfId =
+    remember(publicTournaments) {
+      publicTournaments
+        .filter { it.isVisibleToPlayers() }
+        .groupBy { it.turfId }
+        .mapValues { (_, list) ->
+          list
+            .sortedWith(
+              compareBy<TurfTournament> {
+                when (it.status) {
+                  "open" -> 0
+                  "ongoing" -> 1
+                  else -> 2
+                }
+              }.thenByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            )
+            .first()
+        }
     }
 
   val displayedListings =
@@ -262,6 +289,7 @@ fun HomeScreen(
       activeFilter,
       distanceByTurfId,
       liveStatusByTurfId,
+      activeTournamentByTurfId,
     ) {
       val q = searchQuery.trim()
       val filtered =
@@ -280,7 +308,7 @@ fun HomeScreen(
               HomeFeedFilter.ALL -> true
               HomeFeedFilter.FREE_NOW ->
                 liveStatusByTurfId[turf.id]?.state == LiveTurfBadgeState.FREE_NOW
-              HomeFeedFilter.TOURNAMENTS -> false // Tournaments not yet linked to turfs in DB
+              HomeFeedFilter.TOURNAMENTS -> activeTournamentByTurfId.containsKey(turf.id)
             }
           matchesArea && matchesQuery && matchesChip
         }
@@ -634,7 +662,7 @@ fun HomeScreen(
                   text =
                     when {
                       activeFilter == HomeFeedFilter.TOURNAMENTS ->
-                        "No turf tournaments linked yet"
+                        "No turf tournaments published yet"
                       searchQuery.isNotBlank() ||
                         selectedAreaFilter != "All Areas" ||
                         activeFilter == HomeFeedFilter.FREE_NOW ->
@@ -650,7 +678,7 @@ fun HomeScreen(
                   text =
                     when {
                       activeFilter == HomeFeedFilter.TOURNAMENTS ->
-                        "Tournaments are currently listed in Competitions until turfs link their events."
+                        "Verified turf owners publish open, ongoing, and completed tournaments here."
                       searchQuery.isNotBlank() ||
                         selectedAreaFilter != "All Areas" ||
                         activeFilter == HomeFeedFilter.FREE_NOW ->
@@ -668,7 +696,7 @@ fun HomeScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = CrimsonRed),
                     shape = RoundedCornerShape(10.dp),
                   ) {
-                    Text("Open Competitions", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Open Tournaments", color = Color.White, fontWeight = FontWeight.Bold)
                   }
                 } else if (
                   searchQuery.isNotBlank() ||
@@ -706,26 +734,34 @@ fun HomeScreen(
                   }
                 }
 
+                val todaySchedule = todaySchedulesByTurf[turf.id]
                 val statusInfo =
                   liveStatusByTurfId[turf.id]
-                    ?: GambianSlotTimeHelper.computeLiveStatusForTurf(
-                      openTimeRaw = turf.effectiveOpenTime(),
-                      closeTimeRaw = turf.effectiveCloseTime(),
-                      slotMinutesRaw = turf.effectiveSlotMinutes(),
-                      isOpen = turf.isOpen,
-                      todaySlots = emptyList(),
+                    ?: GambianSlotTimeHelper.computeLiveStatusFromSchedule(
+                      openingHours = turf.effectiveOpeningHours(),
+                      isOpen = true,
+                      dateIso = todayIso,
+                      daySchedule = todaySchedule,
+                      fallbackTodaySlots = emptyList(),
                       nowMillis = nowMillis,
                     )
-                val todaySlots = todaySlotsByTurf[turf.id].orEmpty()
+                val turfTournament = activeTournamentByTurfId[turf.id]
 
                 InstagramStyleTurfFeedItem(
                   turf = turf,
                   distanceKm = distanceByTurfId[turf.id],
                   statusInfo = statusInfo,
-                  todaySlots = todaySlots,
+                  todayIso = todayIso,
+                  todaySchedule = todaySchedule,
+                  turfTournament = turfTournament,
                   nowMillis = nowMillis,
                   isSaved = favoriteTurfIds.contains(turf.id),
                   onOpenDetail = { onOpenTurfDetail(turf) },
+                  onOpenTournament = {
+                    if (turfTournament != null) {
+                      onOpenTournamentDetail(turfTournament)
+                    }
+                  },
                   onToggleSave = {
                     onToggleFavoriteTurf(turf, favoriteTurfIds.contains(turf.id))
                   },
@@ -802,10 +838,13 @@ private fun InstagramStyleTurfFeedItem(
   turf: TurfListing,
   distanceKm: Double?,
   statusInfo: TurfLiveStatusInfo,
-  todaySlots: List<TurfSlot>,
+  todayIso: String,
+  todaySchedule: TurfDaySchedule?,
+  turfTournament: TurfTournament?,
   nowMillis: Long,
   isSaved: Boolean,
   onOpenDetail: () -> Unit,
+  onOpenTournament: () -> Unit,
   onToggleSave: () -> Unit,
 ) {
   // Decode ONLY cover photo (and logo if set) in feed to preserve slow/expensive mobile data
@@ -832,8 +871,9 @@ private fun InstagramStyleTurfFeedItem(
       LiveTurfBadgeState.CLOSED -> LiveGrey
     }
 
-  // Slide 1 (Cover Photo) + Slide 2 (Live Status). No Slide 3 until DB links tournaments to turfs.
-  val pagerState = rememberPagerState(pageCount = { 2 })
+  // Slide 1 (Cover Photo) + Slide 2 (Live Status) + Slide 3 (Published Turf Tournament when present).
+  val slideCount = if (turfTournament != null) 3 else 2
+  val pagerState = rememberPagerState(pageCount = { slideCount })
 
   Column(
     modifier = Modifier.fillMaxWidth().background(ObsidianBlack).testTag("home_turf_item_${turf.id}"),
@@ -1004,15 +1044,22 @@ private fun InstagramStyleTurfFeedItem(
             )
           }
         }
-      } else {
-        // SLIDE 2: Live Status Built From Today's Slots (PII-free)
+      } else if (page == 1) {
+        // SLIDE 2: Live Status Built From Today's Free/Busy Schedule (PII-free)
         TurfLiveStatusSlide(
           turf = turf,
           statusInfo = statusInfo,
           statusColor = statusColor,
-          todaySlots = todaySlots,
+          todayIso = todayIso,
+          todaySchedule = todaySchedule,
           nowMillis = nowMillis,
           onClick = onOpenDetail,
+        )
+      } else if (turfTournament != null) {
+        // SLIDE 3: Same single-source TurfTournament record (only open / ongoing / completed)
+        TurfTournamentFeedSlide(
+          tournament = turfTournament,
+          onClick = onOpenTournament,
         )
       }
     }
@@ -1026,7 +1073,7 @@ private fun InstagramStyleTurfFeedItem(
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        repeat(2) { index ->
+        repeat(slideCount) { index ->
           val active = pagerState.currentPage == index
           Box(
             modifier =
@@ -1147,20 +1194,40 @@ private fun TurfLiveStatusSlide(
   turf: TurfListing,
   statusInfo: TurfLiveStatusInfo,
   statusColor: Color,
-  todaySlots: List<TurfSlot>,
+  todayIso: String,
+  todaySchedule: TurfDaySchedule?,
   nowMillis: Long,
   onClick: () -> Unit,
 ) {
-  val timeline =
-    remember(turf.id, turf.openTime, turf.closeTime, turf.slotMinutes, todaySlots, nowMillis) {
-      GambianSlotTimeHelper.buildTodayDisplayTimeline(
-        openTimeRaw = turf.effectiveOpenTime(),
-        closeTimeRaw = turf.effectiveCloseTime(),
-        slotMinutesRaw = turf.effectiveSlotMinutes(),
-        todaySlots = todaySlots,
+  val ranges = remember(todaySchedule) { todaySchedule?.ranges?.values?.toList().orEmpty() }
+  val minuteBucket = nowMillis / 60_000L
+  val expiredCount =
+    remember(ranges, nowMillis / 5_000L) {
+      ranges.count { it.effectiveEndMillis() <= nowMillis }
+    }
+  val openingHours =
+    remember(turf.openingHours, turf.openTime, turf.closeTime) {
+      turf.effectiveOpeningHours()
+    }
+  val dayTimeline =
+    remember(
+      turf.id,
+      openingHours,
+      todayIso,
+      todaySchedule,
+      minuteBucket,
+      expiredCount,
+    ) {
+      GambianSlotTimeHelper.buildFlexibleDayTimeline(
+        dateIso = todayIso,
+        openingHours = openingHours,
+        activeRanges = ranges,
         nowMillis = nowMillis,
+        isOpen = true,
+        includePassedBusy = false,
       )
     }
+  val timeline = dayTimeline.entries
 
   Box(
     modifier =
@@ -1227,7 +1294,7 @@ private fun TurfLiveStatusSlide(
           Spacer(modifier = Modifier.height(4.dp))
           Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
-              text = statusInfo.primaryDetail,
+              text = "In use, ${statusInfo.primaryDetail.lowercase()}",
               style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
               color = statusColor,
             )
@@ -1258,10 +1325,65 @@ private fun TurfLiveStatusSlide(
 
       Column {
         if (timeline.isNotEmpty()) {
+          val firstEntry = timeline.first()
+          val stripLabel =
+            when {
+              dayTimeline.phase == DayOpenPhase.BEFORE_OPEN_TODAY ->
+                "Opens at ${dayTimeline.openTime12}"
+              openingHours.is24Hours() &&
+                firstEntry.startsAtNow &&
+                firstEntry.isFreeWindow &&
+                firstEntry.freeWindow?.endMinute == 24 * 60 &&
+                timeline.size == 1 ->
+                "Open 24/7 • Free rest of day"
+              firstEntry.startsAtNow && firstEntry.isFreeWindow ->
+                "Now to ${GambianSlotTimeHelper.formatHhMmTo12Hour(firstEntry.endTime)} • Free ${GambianSlotTimeHelper.formatTimelineDurationLabel(firstEntry.durationMinutes)}"
+              firstEntry.status == "in_progress" ->
+                "In use, until ${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(firstEntry.endAtMillis)}"
+              else ->
+                "${GambianSlotTimeHelper.formatHhMmTo12Hour(firstEntry.startTime)} to ${GambianSlotTimeHelper.formatHhMmTo12Hour(firstEntry.endTime)}"
+            }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (dayTimeline.phase == DayOpenPhase.OPEN_NOW_TODAY) {
+              Surface(
+                color = CrimsonRed,
+                shape = RoundedCornerShape(4.dp),
+              ) {
+                Text(
+                  text = "NOW",
+                  style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                  color = Color.White,
+                  modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+              }
+            }
+            Text(
+              text = stripLabel,
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = TextPrimary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Spacer(modifier = Modifier.height(6.dp))
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
           ) {
+            if (dayTimeline.phase == DayOpenPhase.OPEN_NOW_TODAY) {
+              Box(
+                modifier =
+                  Modifier.width(3.dp)
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color.White)
+              )
+            }
             timeline.take(10).forEach { slot ->
               val barColor =
                 when (slot.status) {
@@ -1272,7 +1394,7 @@ private fun TurfLiveStatusSlide(
                 }
               Box(
                 modifier =
-                  Modifier.weight(1f)
+                  Modifier.weight(slot.durationMinutes.toFloat().coerceAtLeast(15f))
                     .height(6.dp)
                     .clip(RoundedCornerShape(3.dp))
                     .background(barColor.copy(alpha = 0.85f))
@@ -1287,7 +1409,7 @@ private fun TurfLiveStatusSlide(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "${GambianSlotTimeHelper.formatHhMmTo12Hour(turf.effectiveOpenTime())} – ${GambianSlotTimeHelper.formatHhMmTo12Hour(turf.effectiveCloseTime())}",
+            text = GambianSlotTimeHelper.formatOpeningHoursLabel(openingHours),
             style = MaterialTheme.typography.labelSmall,
             color = TextMuted,
           )
@@ -1297,6 +1419,149 @@ private fun TurfLiveStatusSlide(
             color = CrimsonRed,
           )
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TurfTournamentFeedSlide(
+  tournament: TurfTournament,
+  onClick: () -> Unit,
+) {
+  val bannerBitmap =
+    remember(tournament.bannerPhoto) {
+      if (tournament.bannerPhoto.isNotBlank()) {
+        TurfPhotoCompressor.decodeDataUriToImageBitmap(tournament.bannerPhoto)
+      } else null
+    }
+  val (badgeBg, badgeDot, badgeText) =
+    when (tournament.status) {
+      "open" -> Triple(Color(0xFF0E2918), LiveGreen, "Registration open")
+      "ongoing" -> Triple(Color(0xFF3A1215), CrimsonRed, "Tournament ongoing")
+      else -> Triple(ObsidianCardElevated, GoldTrophy, "Completed")
+    }
+
+  Box(
+    modifier =
+      Modifier.fillMaxSize()
+        .clickable(onClick = onClick)
+        .testTag("home_slide_tournament_${tournament.id}"),
+  ) {
+    if (bannerBitmap != null) {
+      Image(
+        bitmap = bannerBitmap,
+        contentDescription = tournament.name,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      Image(
+        painter = painterResource(id = R.drawable.img_trophy_cup),
+        contentDescription = tournament.name,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+
+    Box(
+      modifier =
+        Modifier.fillMaxSize()
+          .background(
+            Brush.verticalGradient(
+              0.0f to ObsidianBlack.copy(alpha = 0.45f),
+              0.5f to ObsidianBlack.copy(alpha = 0.65f),
+              1.0f to ObsidianBlack.copy(alpha = 0.94f),
+            )
+          )
+    )
+
+    Column(
+      modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp),
+      verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Surface(color = badgeBg, shape = RoundedCornerShape(50)) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(badgeDot))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = badgeText,
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = TextPrimary,
+            )
+          }
+        }
+        Text(
+          text = tournament.teamsCountLabel(),
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = Color.White.copy(alpha = 0.9f),
+        )
+      }
+
+      Column {
+        Text(
+          text = tournament.name.uppercase(),
+          style =
+            MaterialTheme.typography.headlineSmall.copy(
+              fontWeight = FontWeight.ExtraBold,
+              letterSpacing = 0.6.sp,
+            ),
+          color = Color.White,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+          text =
+            "${tournament.prizeText} prize  •  ${
+              if (tournament.entryFee <= 0L) "Free entry" else "Entry D${tournament.entryFee}"
+            }  •  ${GambianSlotTimeHelper.formatTournamentDateRange(tournament.startDate, tournament.endDate)}",
+          style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+          color = TextPrimary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text =
+            when (tournament.status) {
+              "open" -> GambianSlotTimeHelper.formatDeadlineCountdownLabel(tournament.registrationDeadline)
+              "completed" ->
+                tournament.winnerTeamName.takeIf { it.isNotBlank() }?.let { "Winner: $it" }
+                  ?: "Completed"
+              else -> "Live tournament at ${tournament.turfName}"
+            },
+          style = MaterialTheme.typography.labelSmall,
+          color = GoldTrophy,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text =
+            when (tournament.status) {
+              "open" -> "Register / View →"
+              "ongoing" -> "View Bracket →"
+              else -> "View Results →"
+            },
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+          color = CrimsonRed,
+        )
       }
     }
   }

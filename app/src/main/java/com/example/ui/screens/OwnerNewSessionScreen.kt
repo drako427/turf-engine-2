@@ -57,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,9 +79,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.catalog.GambianSlotTimeHelper
+import com.example.data.catalog.ServerClock
 import com.example.data.catalog.TurfPhotoCompressor
+import com.example.data.model.TurfDaySchedule
 import com.example.data.model.TurfListing
 import com.example.data.model.TurfSlot
+import com.example.data.model.TurfVenueBooking
 import com.example.ui.components.VerifiedBadge
 import com.example.ui.theme.CrimsonGlow
 import com.example.ui.theme.CrimsonRed
@@ -92,99 +96,135 @@ import com.example.ui.theme.ObsidianCardElevated
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import java.util.Locale
 import kotlinx.coroutines.delay
 
 @Composable
 fun OwnerNewSessionScreen(
   turf: TurfListing,
   selectedDateIso: String,
-  slotsForDay: List<TurfSlot>,
-  initialStartTime: String?,
+  daySchedule: TurfDaySchedule?,
+  bookings: List<TurfVenueBooking>,
+  initialStartMinute: Int?,
   isBusy: Boolean,
   onBack: () -> Unit,
-  onSubmitSession: (
+  onSubmitFlexibleSession: (
     dateIso: String,
-    coveredSlots: List<TurfSlot>,
     customerName: String,
     phone: String,
-    startTime: String,
-    endTime: String,
-    hours: Double,
+    startMinute: Int,
+    durationMinutes: Int,
     totalPrice: Long,
     paymentMethod: String,
     startNow: Boolean,
+    capEndsAtMillis: Long?,
+    delayNextBookingId: String?,
+    delayedNextStartMillis: Long?,
+    delayedNextEndMillis: Long?,
     onResult: (Result<String>) -> Unit,
   ) -> Unit,
 ) {
   BackHandler(onBack = onBack)
 
-  var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  var nowMillis by remember { mutableLongStateOf(ServerClock.nowMillis()) }
   LaunchedEffect(Unit) {
     while (true) {
-      delay(5000L)
-      nowMillis = System.currentTimeMillis()
+      delay(1000L)
+      nowMillis = ServerClock.nowMillis()
     }
   }
 
-  val fallbackWindows =
-    remember(turf.openTime, turf.closeTime, turf.slotMinutes) {
-      GambianSlotTimeHelper.generateSlotWindows(
-        turf.effectiveOpenTime(),
-        turf.effectiveCloseTime(),
-        turf.effectiveSlotMinutes(),
+  val todayIso = remember(nowMillis / 60_000L) { GambianSlotTimeHelper.todayIsoDateGmt(nowMillis) }
+  val isToday = selectedDateIso == todayIso
+  val nowMin = remember(selectedDateIso, nowMillis / 60_000L) {
+    GambianSlotTimeHelper.minuteOfDayGmt(selectedDateIso, nowMillis)
+  }
+
+  val openingHours = remember(turf.id, turf.openingHours, turf.openTime, turf.closeTime) {
+    turf.effectiveOpeningHours()
+  }
+  val openBands = remember(openingHours) {
+    GambianSlotTimeHelper.openMinuteBands(openingHours)
+  }
+
+  val activeRanges =
+    remember(daySchedule) {
+      daySchedule?.ranges?.values?.toList().orEmpty()
+    }
+  val bookingsById = remember(bookings) { bookings.associateBy { it.id } }
+
+  // Walk-in start options: current minute (if today & within opening hours) + all free 30-min options + fallback 30-min grid
+  val ownerOpenStarts =
+    remember(selectedDateIso, openingHours, activeRanges, nowMillis / 60_000L) {
+      GambianSlotTimeHelper.generateOwnerStartMinutes(
+        dateIso = selectedDateIso,
+        openingHours = openingHours,
+        activeRanges = activeRanges,
+        nowMillis = nowMillis,
       )
     }
 
-  val startTimeOptions =
-    remember(slotsForDay, fallbackWindows) {
-      if (slotsForDay.isNotEmpty()) slotsForDay.map { it.startTime }.distinct().sorted()
-      else fallbackWindows.map { it.startTime }
-    }
-  val endTimeOptionsAll =
-    remember(slotsForDay, fallbackWindows) {
-      if (slotsForDay.isNotEmpty()) slotsForDay.map { it.endTime }.distinct().sorted()
-      else fallbackWindows.map { it.endTime }
+  val allStartMinutes =
+    remember(openBands, isToday, nowMin, ownerOpenStarts) {
+      val set = linkedSetOf<Int>()
+      for ((bStart, bEnd) in openBands) {
+        if (isToday && nowMin in bStart..(bEnd - 30)) {
+          set += nowMin
+        }
+        var m = ((bStart + 29) / 30) * 30
+        while (m <= bEnd - 30) {
+          if (!isToday || m >= nowMin) {
+            set += m
+          }
+          m += 30
+        }
+      }
+      set.addAll(ownerOpenStarts)
+      set.toList().sorted()
     }
 
-  val defaultStart =
-    remember(initialStartTime, slotsForDay, startTimeOptions) {
-      if (!initialStartTime.isNullOrBlank() && startTimeOptions.contains(initialStartTime)) {
-        initialStartTime
-      } else {
-        val nowHhMm = GambianSlotTimeHelper.currentHhMmGmt()
-        val isToday = selectedDateIso == GambianSlotTimeHelper.todayIsoDateGmt()
-        val bestOpen =
-          slotsForDay
-            .filter { it.effectiveStatus() == "available" && (!isToday || it.endTime > nowHhMm) }
-            .minByOrNull { it.startTime }
-            ?.startTime
-        bestOpen ?: startTimeOptions.firstOrNull() ?: "16:00"
+  val defaultStartMinute =
+    remember(initialStartMinute, allStartMinutes, ownerOpenStarts, openBands) {
+      when {
+        initialStartMinute != null &&
+          openBands.any { (s, e) -> initialStartMinute in s..(e - 30) } -> initialStartMinute
+        ownerOpenStarts.isNotEmpty() -> ownerOpenStarts.first()
+        allStartMinutes.isNotEmpty() -> allStartMinutes.first()
+        else -> openBands.firstOrNull()?.first ?: (8 * 60)
       }
     }
 
   var customerName by remember { mutableStateOf("") }
   var phone by remember { mutableStateOf("") }
-  var startTime by remember(defaultStart) { mutableStateOf(defaultStart) }
-  var finishTime by remember(defaultStart, endTimeOptionsAll) {
-    val startMins = GambianSlotTimeHelper.parseHhMmToMinutes(defaultStart) ?: 960
-    val twoHourTarget = GambianSlotTimeHelper.minutesToHhMm(startMins + 120)
-    val preferred =
-      endTimeOptionsAll.firstOrNull { it == twoHourTarget }
-        ?: endTimeOptionsAll.firstOrNull {
-          (GambianSlotTimeHelper.parseHhMmToMinutes(it) ?: 0) > startMins
-        }
-        ?: twoHourTarget
-    mutableStateOf(preferred)
+  var startMinute by remember(defaultStartMinute) { mutableIntStateOf(defaultStartMinute) }
+  val activeBandCloseMin =
+    remember(startMinute, openBands) {
+      openBands.firstOrNull { (s, e) -> startMinute in s until e }?.second ?: (24 * 60)
+    }
+  var durationMinutes by remember(defaultStartMinute, activeBandCloseMin) {
+    val maxRem = (activeBandCloseMin - defaultStartMinute).coerceAtLeast(30)
+    mutableIntStateOf(if (maxRem >= 120) 120 else if (maxRem >= 60) 60 else maxRem)
   }
 
-  val hoursSelected =
-    remember(startTime, finishTime) {
-      GambianSlotTimeHelper.hoursBetween(startTime, finishTime).coerceAtLeast(0.0)
+  val endMinute = (startMinute + durationMinutes).coerceAtMost(activeBandCloseMin)
+  val effectiveDurationMinutes = (endMinute - startMinute).coerceAtLeast(30)
+
+  val finishOptions =
+    remember(startMinute, activeBandCloseMin) {
+      val list = mutableListOf<Int>()
+      var cand = startMinute + 30
+      while (cand <= activeBandCloseMin) {
+        list += cand
+        cand += 30
+      }
+      if (list.isEmpty() && activeBandCloseMin > startMinute) {
+        list += activeBandCloseMin
+      }
+      list
     }
+
   val autoCalculatedPrice =
-    remember(hoursSelected, turf.pricePerHour) {
-      (hoursSelected * turf.pricePerHour).toLong().coerceAtLeast(0L)
+    remember(effectiveDurationMinutes, turf.pricePerHour) {
+      GambianSlotTimeHelper.calculatePriceDalasi(effectiveDurationMinutes, turf.pricePerHour)
     }
 
   var totalPriceInput by remember(autoCalculatedPrice) {
@@ -194,20 +234,32 @@ fun OwnerNewSessionScreen(
   var showStartMenu by remember { mutableStateOf(false) }
   var showFinishMenu by remember { mutableStateOf(false) }
   var formError by remember { mutableStateOf<String?>(null) }
+  var showOverlapWarningDialog by remember { mutableStateOf(false) }
 
-  val coveredSlots =
-    remember(slotsForDay, startTime, finishTime) {
-      GambianSlotTimeHelper.findCoveredSlotsForRange(slotsForDay, startTime, finishTime)
-    }
-  val overlappingConflict =
-    remember(coveredSlots, nowMillis) {
-      coveredSlots.firstOrNull {
-        it.effectiveStatus(nowMillis) in listOf("booked", "in_progress", "blocked")
-      }
-    }
-  val isStartNow =
-    remember(selectedDateIso, startTime, nowMillis) {
-      GambianSlotTimeHelper.isStartTimeNow(selectedDateIso, startTime, nowMillis)
+  val isStartNow = isToday && kotlin.math.abs(startMinute - nowMin) <= 1
+  val durationMillis = effectiveDurationMinutes.toLong() * 60_000L
+  val dayStartMs = remember(selectedDateIso) { GambianSlotTimeHelper.dayStartEpochMillisGmt(selectedDateIso) }
+  val scheduledStartMillis = dayStartMs + startMinute.toLong() * 60_000L
+
+  val liveCollisionCheck =
+    remember(
+      activeRanges,
+      selectedDateIso,
+      isStartNow,
+      nowMillis,
+      scheduledStartMillis,
+      durationMillis,
+      openingHours,
+    ) {
+      GambianSlotTimeHelper.inspectFlexibleStartOverlap(
+        activeRanges = activeRanges,
+        dateIso = selectedDateIso,
+        startMillis = if (isStartNow) nowMillis else scheduledStartMillis,
+        durationMillis = durationMillis,
+        openingHours = openingHours,
+        ownRangeId = null,
+        nowMillis = nowMillis,
+      )
     }
 
   Box(modifier = Modifier.fillMaxSize().background(ObsidianBlack)) {
@@ -437,10 +489,17 @@ fun OwnerNewSessionScreen(
                   horizontalArrangement = Arrangement.SpaceBetween,
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
+                  val startLabel =
+                    GambianSlotTimeHelper.formatHhMmTo12Hour(
+                      GambianSlotTimeHelper.minutesToHhMm(startMinute)
+                    )
                   Text(
-                    text = GambianSlotTimeHelper.formatHhMmTo12Hour(startTime),
+                    text = if (isToday && startMinute == nowMin) "Now ($startLabel)" else startLabel,
                     style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                     color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                   )
                   Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
@@ -455,34 +514,23 @@ fun OwnerNewSessionScreen(
               onDismissRequest = { showStartMenu = false },
               containerColor = ObsidianCardElevated,
             ) {
-              startTimeOptions.forEach { hhMm ->
+              allStartMinutes.forEach { m ->
+                val label = GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(m))
                 DropdownMenuItem(
                   text = {
                     Text(
-                      text = GambianSlotTimeHelper.formatHhMmTo12Hour(hhMm),
+                      text = if (isToday && m == nowMin) "Now ($label)" else label,
                       color = TextPrimary,
                     )
                   },
                   onClick = {
-                    val currentDurMins =
-                      ((GambianSlotTimeHelper.parseHhMmToMinutes(finishTime) ?: 0) -
-                          (GambianSlotTimeHelper.parseHhMmToMinutes(startTime) ?: 0))
-                        .coerceAtLeast(turf.effectiveSlotMinutes().toInt())
-                    startTime = hhMm
-                    val newStartMins = GambianSlotTimeHelper.parseHhMmToMinutes(hhMm) ?: 960
-                    val desiredFinish = GambianSlotTimeHelper.minutesToHhMm(newStartMins + currentDurMins)
-                    val matchingEnd =
-                      endTimeOptionsAll.firstOrNull { it == desiredFinish }
-                        ?: endTimeOptionsAll.lastOrNull {
-                          (GambianSlotTimeHelper.parseHhMmToMinutes(it) ?: 0) > newStartMins &&
-                            (GambianSlotTimeHelper.parseHhMmToMinutes(it) ?: 0) <=
-                              newStartMins + currentDurMins
-                        }
-                        ?: endTimeOptionsAll.firstOrNull {
-                          (GambianSlotTimeHelper.parseHhMmToMinutes(it) ?: 0) > newStartMins
-                        }
-                        ?: desiredFinish
-                    finishTime = matchingEnd
+                    startMinute = m
+                    val bandEnd =
+                      openBands.firstOrNull { (s, e) -> m in s until e }?.second ?: (24 * 60)
+                    val maxAllowed = (bandEnd - m).coerceAtLeast(30)
+                    if (durationMinutes > maxAllowed) {
+                      durationMinutes = ((maxAllowed / 30) * 30).coerceAtLeast(30)
+                    }
                     formError = null
                     showStartMenu = false
                   },
@@ -525,7 +573,7 @@ fun OwnerNewSessionScreen(
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
                   Text(
-                    text = GambianSlotTimeHelper.formatHhMmTo12Hour(finishTime),
+                    text = GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(endMinute)),
                     style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                     color = TextPrimary,
                   )
@@ -542,41 +590,35 @@ fun OwnerNewSessionScreen(
               onDismissRequest = { showFinishMenu = false },
               containerColor = ObsidianCardElevated,
             ) {
-              val sMins = GambianSlotTimeHelper.parseHhMmToMinutes(startTime) ?: 0
-              endTimeOptionsAll
-                .filter { (GambianSlotTimeHelper.parseHhMmToMinutes(it) ?: 0) > sMins }
-                .forEach { hhMm ->
-                  DropdownMenuItem(
-                    text = {
-                      Text(
-                        text = GambianSlotTimeHelper.formatHhMmTo12Hour(hhMm),
-                        color = TextPrimary,
-                      )
-                    },
-                    onClick = {
-                      finishTime = hhMm
-                      formError = null
-                      showFinishMenu = false
-                    },
-                  )
-                }
+              finishOptions.forEach { candEnd ->
+                DropdownMenuItem(
+                  text = {
+                    val durLabel = GambianSlotTimeHelper.formatDurationMinutesLabel(candEnd - startMinute)
+                    Text(
+                      text = "${GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(candEnd))} ($durLabel)",
+                      color = TextPrimary,
+                    )
+                  },
+                  onClick = {
+                    durationMinutes = (candEnd - startMinute).coerceAtLeast(30)
+                    formError = null
+                    showFinishMenu = false
+                  },
+                )
+              }
             }
           }
         }
 
-        // Quick duration chips (1h, 2h, 3h)
+        // Quick duration chips (1h, 1.5h, 2h, 3h)
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          listOf(1, 2, 3).forEach { hrs ->
-            val startMins = GambianSlotTimeHelper.parseHhMmToMinutes(startTime) ?: 960
-            val targetEnd = GambianSlotTimeHelper.minutesToHhMm(startMins + hrs * 60)
-            val targetValid =
-              endTimeOptionsAll.contains(targetEnd) ||
-                (startMins + hrs * 60) <=
-                  (GambianSlotTimeHelper.parseHhMmToMinutes(turf.effectiveCloseTime()) ?: 24 * 60)
-            val isSelected = kotlin.math.abs(hoursSelected - hrs.toDouble()) < 0.05
+          listOf(60, 90, 120, 180).forEach { durMins ->
+            val targetValid = startMinute + durMins <= activeBandCloseMin
+            val isSelected = effectiveDurationMinutes == durMins
+            val chipLabel = GambianSlotTimeHelper.formatMaxBookingMinutesLabel(durMins.toLong())
 
             Surface(
               color = if (isSelected) CrimsonRed else ObsidianCard,
@@ -584,17 +626,17 @@ fun OwnerNewSessionScreen(
               border = BorderStroke(1.dp, if (isSelected) CrimsonGlow else ObsidianBorder),
               modifier =
                 Modifier.weight(1f)
-                  .height(44.dp)
+                  .height(48.dp)
                   .clip(RoundedCornerShape(50))
                   .clickable(enabled = targetValid) {
-                    finishTime = targetEnd
+                    durationMinutes = durMins
                     formError = null
                   }
-                  .testTag("duration_chip_${hrs}h"),
+                  .testTag("duration_chip_$durMins"),
             ) {
               Box(contentAlignment = Alignment.Center) {
                 Text(
-                  text = "${hrs}h",
+                  text = chipLabel,
                   style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                   color =
                     when {
@@ -608,7 +650,7 @@ fun OwnerNewSessionScreen(
           }
         }
 
-        // Price Summary card (auto-calculated + editable for discounts)
+        // Price Summary card (auto-calculated whole dalasi + editable for discounts)
         Surface(
           color = ObsidianCard,
           shape = RoundedCornerShape(16.dp),
@@ -636,15 +678,8 @@ fun OwnerNewSessionScreen(
               horizontalArrangement = Arrangement.SpaceBetween,
               verticalAlignment = Alignment.CenterVertically,
             ) {
-              val hoursLabel =
-                if (hoursSelected % 1.0 == 0.0) {
-                  val intH = hoursSelected.toInt()
-                  "$intH ${if (intH == 1) "hour" else "hours"}"
-                } else {
-                  String.format(Locale.US, "%.1f hours", hoursSelected)
-                }
               Text(
-                text = "$hoursLabel x D${turf.pricePerHour}",
+                text = "${GambianSlotTimeHelper.formatDurationMinutesLabel(effectiveDurationMinutes)} x D${turf.pricePerHour}",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = TextPrimary,
               )
@@ -733,43 +768,99 @@ fun OwnerNewSessionScreen(
           }
         }
 
+        // Live server-timer finish estimate preview when starting immediately
+        if (isStartNow && effectiveDurationMinutes >= 30) {
+          Surface(
+            color = EmeraldOpen.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, EmeraldOpen.copy(alpha = 0.4f)),
+            modifier = Modifier.fillMaxWidth().testTag("new_session_live_estimate"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Schedule,
+                contentDescription = null,
+                tint = EmeraldOpen,
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              val estEndLabel =
+                GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nowMillis + durationMillis)
+              Text(
+                text = "Starts on server time • Ends ~$estEndLabel",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                color = EmeraldOpen,
+              )
+            }
+          }
+        }
+
         // Overlap Warning / Error Banner
         val conflictBannerText =
           when {
-            overlappingConflict != null -> {
+            liveCollisionCheck.hasInProgressConflict -> {
+              val active = liveCollisionCheck.inProgressConflict!!
               val label =
-                "${GambianSlotTimeHelper.formatHhMmTo12Hour(overlappingConflict.startTime)} – ${GambianSlotTimeHelper.formatHhMmTo12Hour(overlappingConflict.endTime)}"
-              val stateWord =
-                when (overlappingConflict.effectiveStatus(nowMillis)) {
-                  "in_progress" -> "in use"
-                  "booked" -> "already booked"
-                  else -> "blocked"
-                }
-              "Overlaps a $stateWord slot ($label). Please select another time."
+                "${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(active.effectiveStartMillis())} – ${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(active.effectiveEndMillis())}"
+              "Overlaps an in use session ($label). End the active session first."
             }
-            coveredSlots.isEmpty() ->
-              "No open schedule slots found for $selectedDateIso in that range."
+            isStartNow && liveCollisionCheck.hasCollision -> {
+              val nextRange = liveCollisionCheck.collidingRange!!
+              val label =
+                "${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveStartMillis())} – ${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveEndMillis())}"
+              val stateWord = if (nextRange.kind == "block") "blocked range" else "booked session"
+              "Overlaps a $stateWord ($label). Tap Start Timer to cap or delay."
+            }
+            !isStartNow && liveCollisionCheck.hasCollision -> {
+              val nextRange = liveCollisionCheck.collidingRange!!
+              val label =
+                "${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveStartMillis())} – ${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveEndMillis())}"
+              "Overlaps an existing range ($label). Pick another start time or shorter duration."
+            }
             else -> formError
           }
 
         if (conflictBannerText != null) {
-          Surface(
-            color = CrimsonRed.copy(alpha = 0.16f),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, CrimsonRed.copy(alpha = 0.6f)),
-            modifier = Modifier.fillMaxWidth().testTag("new_session_error_banner"),
-          ) {
+          val isAmberOverlapHint =
+            isStartNow &&
+              !liveCollisionCheck.hasInProgressConflict &&
+              liveCollisionCheck.hasCollision &&
+              formError == null
+          if (isAmberOverlapHint) {
+            Surface(
+              color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.65f)),
+              modifier = Modifier.fillMaxWidth().testTag("new_session_error_banner"),
+            ) {
+              Text(
+                text = conflictBannerText,
+                color = TextPrimary,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(12.dp),
+              )
+            }
+          } else {
             Text(
               text = conflictBannerText,
-              color = TextPrimary,
-              style = MaterialTheme.typography.bodyMedium,
-              modifier = Modifier.padding(12.dp),
+              color = Color(0xFFFCA5A5),
+              style = MaterialTheme.typography.bodySmall,
+              modifier =
+                Modifier.fillMaxWidth()
+                  .padding(horizontal = 2.dp, vertical = 2.dp)
+                  .testTag("new_session_error_banner"),
             )
           }
         }
 
         Spacer(modifier = Modifier.height(6.dp))
       }
+
+      var isSubmitting by remember { mutableStateOf(false) }
+      val submitBusy = isBusy || isSubmitting
 
       // Bottom Submit Action ("Start Timer" when now, "Confirm Booking" when later)
       Surface(
@@ -784,42 +875,60 @@ fun OwnerNewSessionScreen(
             when {
               cleanName.isEmpty() -> formError = "Customer or team name is required."
               cleanPhone.isEmpty() -> formError = "Phone number is required."
-              hoursSelected <= 0.0 -> formError = "Finish time must be after start time."
-              coveredSlots.isEmpty() ->
-                formError = "No slots cover the selected time range on $selectedDateIso."
-              overlappingConflict != null -> {
+              endMinute <= startMinute || effectiveDurationMinutes < 30 ->
+                formError = "Session must be at least 30 minutes within opening hours."
+              liveCollisionCheck.hasInProgressConflict -> {
+                val active = liveCollisionCheck.inProgressConflict!!
                 val label =
-                  "${GambianSlotTimeHelper.formatHhMmTo12Hour(overlappingConflict.startTime)}–${GambianSlotTimeHelper.formatHhMmTo12Hour(overlappingConflict.endTime)}"
-                formError = "Selected time overlaps a ${overlappingConflict.effectiveStatus(nowMillis)} slot ($label)."
+                  "${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(active.effectiveStartMillis())}–${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(active.effectiveEndMillis())}"
+                formError = "Pitch is already in use ($label)."
+              }
+              isStartNow && liveCollisionCheck.hasCollision -> {
+                formError = null
+                showOverlapWarningDialog = true
+              }
+              !isStartNow && liveCollisionCheck.hasCollision -> {
+                val nextRange = liveCollisionCheck.collidingRange!!
+                val label =
+                  "${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveStartMillis())}–${GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(nextRange.effectiveEndMillis())}"
+                formError = "Selected time overlaps an existing booking ($label)."
               }
               else -> {
                 formError = null
-                onSubmitSession(
+                isSubmitting = true
+                onSubmitFlexibleSession(
                   selectedDateIso,
-                  coveredSlots,
                   cleanName,
                   cleanPhone,
-                  startTime,
-                  finishTime,
-                  hoursSelected,
+                  startMinute,
+                  effectiveDurationMinutes,
                   parsedTotal,
                   paymentMethod,
                   isStartNow,
+                  null,
+                  null,
+                  null,
+                  null,
                 ) { result ->
+                  isSubmitting = false
                   if (result.isFailure) {
                     formError =
-                      result.exceptionOrNull()?.localizedMessage ?: "Could not save session."
+                      com.example.data.remote.AppErrorMapper.toUserMessage(
+                        error = result.exceptionOrNull(),
+                        logTag = "OwnerNewSession",
+                        context = "createFlexibleSessionBooking",
+                      )
                   }
                 }
               }
             }
           },
-          enabled = !isBusy,
+          enabled = !submitBusy,
           colors = ButtonDefaults.buttonColors(containerColor = CrimsonRed, contentColor = Color.White),
           shape = RoundedCornerShape(16.dp),
           modifier = Modifier.fillMaxWidth().height(56.dp).testTag("new_session_submit_button"),
         ) {
-          if (isBusy) {
+          if (submitBusy) {
             CircularProgressIndicator(
               color = Color.White,
               strokeWidth = 2.5.dp,
@@ -841,6 +950,85 @@ fun OwnerNewSessionScreen(
         }
       }
     }
+  }
+
+  if (showOverlapWarningDialog && liveCollisionCheck.hasCollision) {
+    val cleanName = customerName.trim()
+    val cleanPhone = phone.trim()
+    val parsedTotal = totalPriceInput.toLongOrNull() ?: autoCalculatedPrice
+    val colliding = liveCollisionCheck.collidingRange
+    val nextBooking = colliding?.let { bookingsById[it.id] }
+
+    FlexibleOverlapWarningDialog(
+      isExtendMode = false,
+      proposedEndMillis = liveCollisionCheck.targetEndMillis,
+      currentEndMillis = null,
+      collisionCheck = liveCollisionCheck,
+      nextBooking = nextBooking,
+      onPrimaryCapOrStop = {
+        val capMs = liveCollisionCheck.cappedEndMillis
+        showOverlapWarningDialog = false
+        if (capMs != null) {
+          val cappedMins =
+            ((capMs - nowMillis) / 60_000L).toInt().coerceIn(5, effectiveDurationMinutes)
+          onSubmitFlexibleSession(
+            selectedDateIso,
+            cleanName,
+            cleanPhone,
+            startMinute,
+            cappedMins,
+            parsedTotal,
+            paymentMethod,
+            true,
+            capMs,
+            null,
+            null,
+            null,
+          ) { result ->
+            if (result.isFailure) {
+              formError =
+                com.example.data.remote.AppErrorMapper.toUserMessage(
+                  error = result.exceptionOrNull(),
+                  logTag = "OwnerNewSession",
+                  context = "capStartSession",
+                )
+            }
+          }
+        }
+      },
+      onDelayNextBooking = {
+        val nextRange = colliding
+        val shiftedStart = liveCollisionCheck.delayedNextStartMillis
+        val shiftedEnd = liveCollisionCheck.delayedNextEndMillis
+        showOverlapWarningDialog = false
+        if (nextRange != null && shiftedStart != null && shiftedEnd != null) {
+          onSubmitFlexibleSession(
+            selectedDateIso,
+            cleanName,
+            cleanPhone,
+            startMinute,
+            effectiveDurationMinutes,
+            parsedTotal,
+            paymentMethod,
+            true,
+            null,
+            nextRange.id,
+            shiftedStart,
+            shiftedEnd,
+          ) { result ->
+            if (result.isFailure) {
+              formError =
+                com.example.data.remote.AppErrorMapper.toUserMessage(
+                  error = result.exceptionOrNull(),
+                  logTag = "OwnerNewSession",
+                  context = "delayStartSession",
+                )
+            }
+          }
+        }
+      },
+      onDismiss = { showOverlapWarningDialog = false },
+    )
   }
 }
 

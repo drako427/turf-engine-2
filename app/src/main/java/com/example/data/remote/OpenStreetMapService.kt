@@ -155,14 +155,6 @@ object OpenStreetMapService {
                 } == true
               if (isExplicitOtherSport) return@mapNotNull null
 
-              // Skip OSM pitches that overlap a curated Football Hub turf (< 90m)
-              val nearCurated =
-                GambianFootballCatalog.turfs.any { turf ->
-                  GambianFootballCatalog.haversineDistanceKm(lat, lon, turf.latitude, turf.longitude) <
-                    0.09
-                }
-              if (nearCurated) return@mapNotNull null
-
               val areaName =
                 tags["addr:city"]
                   ?: tags["addr:suburb"]

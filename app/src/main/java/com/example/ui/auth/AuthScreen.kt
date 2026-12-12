@@ -63,7 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.data.remote.AppErrorMapper
 import com.example.data.repository.FootballHubRepository
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.example.ui.components.FootballBrandLogo
 import com.example.ui.components.GambianFlagBadge
 import com.example.ui.theme.CrimsonRed
@@ -150,7 +152,22 @@ fun AuthScreen(
       } else {
         isVerifyingAccess = false
         onOwnerModeCleared()
-        localErrorMessage = context.getString(R.string.invalid_membership_code_error)
+        val err = result.exceptionOrNull()
+        val fsError =
+          err?.let {
+            generateSequence(it) { c -> c.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          }
+        localErrorMessage =
+          if (fsError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+            err is IllegalArgumentException
+          ) {
+            AppErrorMapper.logError("Auth", "verifyMembershipCode", err)
+            context.getString(R.string.invalid_membership_code_error)
+          } else {
+            AppErrorMapper.toUserMessage(err, "Auth", "verifyMembershipCode")
+          }
       }
     }
   }

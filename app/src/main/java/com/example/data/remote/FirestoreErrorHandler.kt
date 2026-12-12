@@ -55,6 +55,10 @@ fun handleFirestoreError(
     }
 
   val jsonString = errorInfoJson.toString()
-  Log.e("FirestoreError", "Firestore Error: $jsonString")
+  try {
+    Log.e("FirestoreError", "Firestore Error: $jsonString", rootError)
+  } catch (_: RuntimeException) {
+    // JVM unit tests without Android Log stub
+  }
   return jsonString
 }

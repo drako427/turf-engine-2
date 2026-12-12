@@ -3,7 +3,6 @@ package com.example.data.catalog
 import com.example.data.model.FootballTeam
 import com.example.data.model.GeoPoint
 import com.example.data.model.HubNotification
-import com.example.data.model.SeedChallenge
 import com.example.data.model.TeamMatchResult
 import com.example.data.model.Tournament
 import com.example.data.model.TurfVenue
@@ -30,15 +29,24 @@ object GambianFootballCatalog {
       "tabokoto" to GeoPoint(13.4148, -16.6815),
     )
 
+  val DEFAULT_GAMBIA_CENTER = GeoPoint(13.4383, -16.6781) // Serrekunda / Greater Banjul
+
   fun resolveAreaPoint(cityOrArea: String): GeoPoint {
     val normalized = cityOrArea.trim().lowercase()
     cityCoordinates.entries.firstOrNull { (key, _) ->
       normalized == key || normalized.contains(key)
     }?.let { return it.value }
-    return GeoPoint(13.4383, -16.6781) // Greater Banjul / Serrekunda center
+    return DEFAULT_GAMBIA_CENTER
   }
 
-  fun haversineDistanceKm(
+  fun hasValidCoordinates(lat: Double, lon: Double): Boolean =
+    lat.isFinite() &&
+      lon.isFinite() &&
+      lat in -90.0..90.0 &&
+      lon in -180.0..180.0 &&
+      !(lat == 0.0 && lon == 0.0)
+
+  fun haversineDistanceKmExact(
     lat1: Double,
     lon1: Double,
     lat2: Double,
@@ -54,11 +62,30 @@ object GambianFootballCatalog {
           sin(dLon / 2) *
           sin(dLon / 2)
     val c = 2 * atan2(sqrt(a), sqrt(1 - a))
-    return ((earthRadiusKm * c) * 10.0).roundToInt() / 10.0
+    return earthRadiusKm * c
+  }
+
+  fun haversineDistanceKm(
+    lat1: Double,
+    lon1: Double,
+    lat2: Double,
+    lon2: Double,
+  ): Double {
+    return ((haversineDistanceKmExact(lat1, lon1, lat2, lon2)) * 10.0).roundToInt() / 10.0
+  }
+
+  fun formatDistanceLabel(distanceKm: Double): String {
+    val meters = (distanceKm * 1000.0).roundToInt().coerceAtLeast(0)
+    return if (meters < 1000) {
+      "$meters m"
+    } else {
+      val roundedKm = ((distanceKm * 10.0).roundToInt()) / 10.0
+      String.format(java.util.Locale.US, "%.1f km", roundedKm)
+    }
   }
 
   fun estimateWalkMinutes(distanceKm: Double): Int =
-    (distanceKm * 12.0).roundToInt().coerceAtLeast(3)
+    (distanceKm * 12.0).roundToInt().coerceAtLeast(1)
 
   val dateOptions = listOf("Sat Nov 22", "Sun Nov 23", "Mon Nov 24", "Tue Nov 25")
 
@@ -298,7 +325,7 @@ object GambianFootballCatalog {
         entryFee = "D1,200 / team",
         isFeatured = false,
         description =
-          "High-stakes knockout tournament featuring group stages at Paradise Turf and finals under the floodlights in Banjul.",
+          "Exciting knockout tournament featuring group stages at Paradise Turf and finals under the floodlights in Banjul.",
       ),
       Tournament(
         id = "brikama_summer_cup",
@@ -324,7 +351,7 @@ object GambianFootballCatalog {
         entryFee = "D1,000 / team",
         isFeatured = false,
         description =
-          "Evening floodlit competition hosted at Paradise Turf with live match tracking and MVP rankings.",
+          "Evening floodlit tournament hosted at Paradise Turf with live match tracking and MVP rankings.",
       ),
       Tournament(
         id = "bakau_independence_shield",
@@ -440,42 +467,6 @@ object GambianFootballCatalog {
       ),
     )
 
-  val seedChallenges =
-    listOf(
-      SeedChallenge(
-        id = "seed_dawda_open",
-        hostTeamName = "Dawda FC",
-        opponentName = "Anyone",
-        turfName = "Paradise Turf",
-        stakeLabel = "D500",
-        format = "7-a-side",
-        scheduleLabel = "Today • 6:00 PM",
-        playersCount = 8,
-        maxPlayers = 14,
-      ),
-      SeedChallenge(
-        id = "seed_young_stars_tabokoto",
-        hostTeamName = "Young Stars FC",
-        opponentName = "Real Tabokoto",
-        turfName = "Senegambia 7s Hub",
-        stakeLabel = "D1,000",
-        format = "7-a-side",
-        scheduleLabel = "Today • 7:00 PM",
-        playersCount = 12,
-        maxPlayers = 14,
-      ),
-      SeedChallenge(
-        id = "seed_banjul_five",
-        hostTeamName = "Banjul United",
-        opponentName = "Anyone",
-        turfName = "Arch 22 Arena",
-        stakeLabel = "D400",
-        format = "5-a-side",
-        scheduleLabel = "Tomorrow • 5:30 PM",
-        playersCount = 6,
-        maxPlayers = 10,
-      ),
-    )
 
   val notifications =
     listOf(
@@ -491,13 +482,6 @@ object GambianFootballCatalog {
         title = "Gambia Champions Cup group draw live",
         subtitle = "Brikama Warriors face Young Stars FC in Group A opener.",
         timeAgo = "2h ago",
-        isUnread = true,
-      ),
-      HubNotification(
-        id = "n3",
-        title = "Dawda FC posted an open D500 challenge",
-        subtitle = "7-a-side kickoff today at 6:00 PM • 8 players confirmed.",
-        timeAgo = "5h ago",
         isUnread = true,
       ),
     )

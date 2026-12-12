@@ -62,7 +62,8 @@
         "timeSlots": { "type": "array", "description": "Bounded list of daily time slots." },
         "openTime": { "type": "string", "description": "Opening time in 24h HH:mm GMT format (default 08:00)." },
         "closeTime": { "type": "string", "description": "Closing time in 24h HH:mm GMT format (default 23:00, supports 24:00)." },
-        "slotMinutes": { "type": "integer", "description": "Slot duration in minutes (60 or 90)." },
+        "slotMinutes": { "type": "integer", "description": "Legacy slot duration in minutes (60 or 90)." },
+        "maxBookingMinutes": { "type": "integer", "enum": [0, 60, 90, 120, 180, 240], "description": "Maximum duration allowed per booking in minutes (0 = no limit up to closing; default 180)." },
         "photos": { "type": "array", "description": "Up to 6 compressed turf photo strings (first is cover photo)." },
         "description": { "type": "string", "description": "Venue summary description." },
         "contactPhone": { "type": "string", "description": "Owner contact phone number." },
@@ -72,6 +73,19 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
       },
       "required": ["ownerId", "name", "area", "city", "latitude", "longitude", "pricePerHour", "primaryFormat", "amenities", "timeSlots", "verificationStatus", "isOpen", "createdAt"]
+    },
+    "TurfDaySchedule": {
+      "title": "TurfDaySchedule",
+      "description": "PII-free daily busy ranges map under turfs/{turfId}/day_schedules/{dateIso}. Free windows are computed client-side as openingHours - active ranges.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "description": "ISO date YYYY-MM-DD in GMT." },
+        "ranges": { "type": "object", "description": "Map of rangeId -> BusyRange (times and status only, strictly no customer names, phones, or user IDs)." },
+        "lastChangedRangeId": { "type": "string", "description": "Range ID modified or added in the latest write." },
+        "secondaryChangedRangeId": { "type": "string", "description": "Optional second range ID updated when an owner delays an immediately following booking." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["date", "ranges", "lastChangedRangeId", "updatedAt"]
     },
     "TurfSlot": {
       "title": "TurfSlot",
@@ -105,8 +119,18 @@
         "totalPrice": { "type": "integer", "description": "Agreed total price in Gambian Dalasi (D)." },
         "paymentMethod": { "type": "string", "enum": ["cash", "wave"], "description": "Recorded payment method." },
         "paid": { "type": "boolean", "description": "Whether payment is recorded." },
-        "slotId": { "type": "string", "description": "Primary covered slot ID." },
-        "slotIds": { "type": "array", "description": "All slot IDs covered by this session." },
+        "slotId": { "type": "string", "description": "Primary covered slot ID (legacy)." },
+        "slotIds": { "type": "array", "description": "All slot IDs covered by this session (legacy)." },
+        "rangeId": { "type": "string", "description": "Corresponding range ID in turfs/{turfId}/day_schedules/{date}." },
+        "playerUserId": { "type": "string", "description": "Booking player Firebase Auth UID when source == player." },
+        "startAtMillis": { "type": "integer", "description": "GMT start epoch millis." },
+        "endAtMillis": { "type": "integer", "description": "GMT end epoch millis." },
+        "originalStartAtMillis": { "type": "integer", "description": "Original start epoch millis before any owner delay." },
+        "durationMinutes": { "type": "integer", "description": "Session duration in minutes." },
+        "wasDelayed": { "type": "boolean", "description": "True if pushed later by a previous session delay." },
+        "delayReason": { "type": "string", "description": "Human-readable notice when delayed by previous match." },
+        "cancelledBy": { "type": "string", "enum": ["owner", "player"], "description": "Actor who cancelled or marked the booking no-show." },
+        "cancelReason": { "type": "string", "description": "Optional reason for cancellation or no-show." },
         "turfId": { "type": "string", "description": "Parent turf ID." },
         "ownerId": { "type": "string", "description": "Turf owner UID." },
         "status": { "type": "string", "enum": ["confirmed", "in_progress", "completed", "no_show", "cancelled"], "description": "Venue booking status." },
@@ -125,14 +149,36 @@
         "turfName": { "type": "string", "description": "Turf venue name." },
         "turfLocation": { "type": "string", "description": "Turf city/area." },
         "pricePerHour": { "type": "integer", "description": "Hourly price in Gambian Dalasi (D)." },
+        "totalPrice": { "type": "integer", "description": "Total rounded price in Gambian Dalasi (D)." },
         "dateLabel": { "type": "string", "description": "Selected date label (e.g., Sat Nov 22)." },
-        "timeSlot": { "type": "string", "description": "Selected time slot (e.g., 11:00-12:00)." },
+        "dateIso": { "type": "string", "description": "Selected date ISO YYYY-MM-DD in GMT." },
+        "timeSlot": { "type": "string", "description": "Selected time range label (e.g., 17:00-18:30)." },
+        "startAtMillis": { "type": "integer", "description": "GMT start epoch millis." },
+        "endAtMillis": { "type": "integer", "description": "GMT end epoch millis." },
+        "originalStartAtMillis": { "type": "integer", "description": "Original start epoch millis if delayed by owner." },
+        "durationMinutes": { "type": "integer", "description": "Duration in minutes." },
+        "rangeId": { "type": "string", "description": "Linked range ID in day_schedules." },
+        "wasDelayed": { "type": "boolean", "description": "True if delayed by a previous overtime session." },
+        "delayReason": { "type": "string", "description": "Notice shown to player when delayed." },
+        "cancelledBy": { "type": "string", "enum": ["owner", "player"], "description": "Actor who cancelled or marked the booking no-show." },
+        "cancelReason": { "type": "string", "description": "Optional reason for cancellation or no-show." },
         "pitchFormat": { "type": "string", "description": "Pitch format (e.g., 7-a-side)." },
-        "status": { "type": "string", "enum": ["confirmed", "cancelled"], "description": "Booking status." },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled", "no_show"], "description": "Booking status." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
       },
       "required": ["userId", "turfId", "turfName", "turfLocation", "pricePerHour", "dateLabel", "timeSlot", "pitchFormat", "status", "createdAt"]
+    },
+    "PlayerBookingQuota": {
+      "title": "PlayerBookingQuota",
+      "description": "Tracks up to 2 active future confirmed bookings per player under users/{userId}/quotas/bookings.",
+      "type": "object",
+      "properties": {
+        "activeBookings": { "type": "object", "description": "Map of active bookingId -> endAtMillis (max 2 entries)." },
+        "lastBookingId": { "type": "string", "description": "Booking ID added in this write, or 'none' when only freeing slots." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["activeBookings", "lastBookingId", "updatedAt"]
     },
     "TournamentRegistration": {
       "title": "TournamentRegistration",
@@ -152,26 +198,62 @@
       },
       "required": ["userId", "tournamentId", "tournamentTitle", "teamName", "location", "dateRange", "prizePool", "status", "createdAt"]
     },
-    "MatchChallenge": {
-      "title": "MatchChallenge",
-      "description": "A 7-a-side or 5-a-side match challenge created or joined by the player.",
+    "Challenge": {
+      "title": "Challenge",
+      "description": "Shared public match challenge posted by a player under /challenges/{challengeId} (strictly no phone numbers).",
       "type": "object",
       "properties": {
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
-        "hostTeamName": { "type": "string", "description": "Host team name." },
-        "opponentName": { "type": "string", "description": "Opponent team name or Anyone." },
-        "turfName": { "type": "string", "description": "Match venue turf name." },
-        "stakeLabel": { "type": "string", "description": "Match stake/fee label (e.g., D500)." },
-        "format": { "type": "string", "description": "Match format (e.g., 7-a-side)." },
-        "scheduleLabel": { "type": "string", "description": "Schedule label (e.g., Today • 6:00 PM)." },
-        "playersCount": { "type": "integer", "description": "Current players joined." },
-        "maxPlayers": { "type": "integer", "description": "Max players for the match." },
-        "isCreatedByUser": { "type": "boolean", "description": "True if created by current user." },
-        "status": { "type": "string", "enum": ["open", "accepted", "completed"], "description": "Challenge lifecycle status." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+        "hostUserId": { "type": "string", "description": "Firebase Auth UID of the host captain." },
+        "hostTeamName": { "type": "string", "description": "Host team or player display name." },
+        "hostCaptainName": { "type": "string", "description": "Host captain display name." },
+        "hostTeamVerified": { "type": "boolean", "description": "Server-enforced false unless a verified team record exists." },
+        "format": { "type": "string", "enum": ["5-a-side", "7-a-side", "11-a-side"], "description": "Pitch format." },
+        "whereType": { "type": "string", "enum": ["turf", "area"], "description": "Whether a verified turf was selected or a custom area was entered." },
+        "turfId": { "type": "string", "description": "Verified turf document ID when whereType is turf." },
+        "turfName": { "type": "string", "description": "Verified turf name matching /turfs/{turfId}.name." },
+        "turfVerified": { "type": "boolean", "description": "True only when whereType is turf and the turf is verified." },
+        "area": { "type": "string", "description": "Gambian area/town (matches turf area when turf is selected)." },
+        "latitude": { "type": "number", "description": "Turf or area latitude." },
+        "longitude": { "type": "number", "description": "Turf or area longitude." },
+        "pitchPricePerHour": { "type": "integer", "description": "Hourly pitch price in Dalasi matching /turfs/{turfId}.pricePerHour when whereType is turf." },
+        "feeRule": { "type": "string", "enum": ["loser_pays", "split", "host_pays"], "description": "Pitch fee rule." },
+        "scheduledAtMillis": { "type": "integer", "description": "GMT kickoff epoch millis (must be > request.time and within 30 days on create)." },
+        "scheduleLabel": { "type": "string", "description": "Display label for date/time." },
+        "note": { "type": "string", "description": "Optional challenge note." },
+        "status": { "type": "string", "enum": ["open", "accepted", "completed", "cancelled"], "description": "Challenge lifecycle state." },
+        "cancelledBy": { "type": "string", "enum": ["host"], "description": "Present when cancelled by host." },
+        "acceptedByUserId": { "type": "string", "description": "Firebase Auth UID of the accepting captain." },
+        "acceptedTeamName": { "type": "string", "description": "Accepting team name." },
+        "acceptedCaptainName": { "type": "string", "description": "Accepting captain display name." },
+        "acceptedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when accepted." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
       },
-      "required": ["userId", "hostTeamName", "opponentName", "turfName", "stakeLabel", "format", "scheduleLabel", "playersCount", "maxPlayers", "isCreatedByUser", "status", "createdAt"]
+      "required": ["hostUserId", "hostTeamName", "hostCaptainName", "hostTeamVerified", "format", "whereType", "area", "turfVerified", "feeRule", "scheduledAtMillis", "scheduleLabel", "status", "createdAt", "updatedAt"]
+    },
+    "ChallengeContact": {
+      "title": "ChallengeContact",
+      "description": "Private captain phone record under /challenges/{challengeId}/contacts/{host|accepted}, readable only by host and accepted opponent after acceptance.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Captain Firebase Auth UID." },
+        "teamName": { "type": "string", "description": "Captain team name." },
+        "captainName": { "type": "string", "description": "Captain name." },
+        "phone": { "type": "string", "description": "Private captain phone number." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "teamName", "captainName", "phone", "createdAt"]
+    },
+    "ChallengeQuota": {
+      "title": "ChallengeQuota",
+      "description": "Tracks up to 3 active open challenges per player under /challenge_quotas/{userId}.",
+      "type": "object",
+      "properties": {
+        "activeChallenges": { "type": "object", "description": "Map of open challengeId -> scheduledAtMillis (max 3 entries)." },
+        "lastChallengeId": { "type": "string", "description": "Challenge ID added in this write, or 'none' when pruning/cancelling." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["activeChallenges", "lastChallengeId", "updatedAt"]
     },
     "PlayerFavorite": {
       "title": "PlayerFavorite",
@@ -184,6 +266,88 @@
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
       },
       "required": ["userId", "targetId", "targetType", "createdAt"]
+    },
+    "TurfTournament": {
+      "title": "TurfTournament",
+      "description": "Single-source tournament created by a verified owner of a verified turf.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the turf owner." },
+        "turfId": { "type": "string", "description": "Verified host turf document ID." },
+        "turfName": { "type": "string", "description": "Host turf name." },
+        "turfArea": { "type": "string", "description": "Host turf area." },
+        "name": { "type": "string", "description": "Tournament title." },
+        "bannerPhoto": { "type": "string", "description": "Compressed JPEG data URI for tournament banner." },
+        "format": { "type": "string", "enum": ["knockout", "league", "groups_knockout"], "description": "Tournament format." },
+        "stage": { "type": "string", "enum": ["registration", "league", "groups", "qualifiers_pending", "knockout", "completed"], "description": "Current tournament phase." },
+        "groupCount": { "type": "integer", "enum": [1, 2, 4], "description": "Optional group count for groups_knockout format." },
+        "advancePerGroup": { "type": "integer", "enum": [1, 2, 3], "description": "Optional number of qualifiers advancing from each group." },
+        "groups": { "type": "object", "description": "Map of group letter (A..D) to assigned approved team names." },
+        "groupQualifiers": { "type": "object", "description": "Map of group letter (A..D) to confirmed advancing teams in exact finishing order." },
+        "startDate": { "type": "string", "description": "Start date in ISO YYYY-MM-DD." },
+        "endDate": { "type": "string", "description": "End date in ISO YYYY-MM-DD." },
+        "registrationDeadline": { "type": "string", "description": "Registration deadline in ISO YYYY-MM-DD." },
+        "maxTeams": { "type": "integer", "enum": [4, 8, 16], "description": "Maximum approved team slots (4, 8, or 16)." },
+        "entryFee": { "type": "integer", "description": "Team entry fee in Gambian Dalasi (D)." },
+        "prizeText": { "type": "string", "description": "Prize description (e.g., D15,000 + Trophy)." },
+        "rules": { "type": "string", "description": "Tournament rules text." },
+        "status": { "type": "string", "enum": ["draft", "open", "closed", "ongoing", "completed", "cancelled"], "description": "Lifecycle status." },
+        "approvedCount": { "type": "integer", "description": "Count of owner-approved teams (determines spots filled)." },
+        "pendingCount": { "type": "integer", "description": "Count of pending team registration requests." },
+        "registeredTeamsCount": { "type": "integer", "description": "Synced count of approved teams for legacy display compatibility." },
+        "approvedTeamNames": { "type": "array", "description": "Public list of approved team names (no PII)." },
+        "winnerTeamName": { "type": "string", "description": "Optional winning team name when completed." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["ownerId", "turfId", "turfName", "turfArea", "name", "bannerPhoto", "format", "startDate", "endDate", "registrationDeadline", "maxTeams", "entryFee", "prizeText", "rules", "status", "approvedCount", "pendingCount", "registeredTeamsCount", "approvedTeamNames", "createdAt"]
+    },
+    "TournamentMatch": {
+      "title": "TournamentMatch",
+      "description": "Tournament match under tournaments/{tournamentId}/matches/{matchId}. Strictly public match metadata only (no phone numbers).",
+      "type": "object",
+      "properties": {
+        "round": { "type": "integer", "description": "Round or matchday index (1..15)." },
+        "matchNumber": { "type": "integer", "description": "Match index (1..120)." },
+        "stage": { "type": "string", "enum": ["knockout", "league", "group"], "description": "Competition stage for this fixture." },
+        "group": { "type": "string", "enum": ["A", "B", "C", "D"], "description": "Optional group label when stage is group." },
+        "matchday": { "type": "integer", "description": "Optional matchday number (1..15) for league or group stage." },
+        "homeTeam": { "type": "string", "description": "Home team name or TBD/winner placeholder." },
+        "awayTeam": { "type": "string", "description": "Away team name or TBD/winner placeholder." },
+        "status": { "type": "string", "enum": ["scheduled", "live", "completed"], "description": "Match lifecycle status." },
+        "scheduledAtMillis": { "type": "integer", "description": "Optional scheduled kickoff time in GMT epoch millis." },
+        "durationMinutes": { "type": "integer", "description": "Optional match duration in minutes." },
+        "homeScore": { "type": "integer", "description": "Home team full-time score." },
+        "awayScore": { "type": "integer", "description": "Away team full-time score." },
+        "decidedOnPenalties": { "type": "boolean", "description": "True if knockout match winner was decided on penalties." },
+        "penaltyWinner": { "type": "string", "description": "Winning team name when decidedOnPenalties is true." },
+        "walkover": { "type": "boolean", "description": "True if decided by walkover (team no-show, locked at 3-0)." },
+        "winner": { "type": "string", "description": "Winning team name once completed (null on league/group draws)." },
+        "nextMatchId": { "type": "string", "description": "Next round match document ID for winner advancement, or null." },
+        "slot": { "type": "string", "enum": ["home", "away"], "description": "Target slot in nextMatchId (home or away), or null." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["round", "matchNumber", "homeTeam", "awayTeam", "status", "decidedOnPenalties", "walkover", "createdAt", "updatedAt"]
+    },
+    "TeamTournamentRegistration": {
+      "title": "TeamTournamentRegistration",
+      "description": "Team registration under tournaments/{tournamentId}/registrations/{userId}. Captain phone is private to owner/admin/player.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Captain/player Firebase Auth UID." },
+        "tournamentId": { "type": "string", "description": "Parent tournament ID." },
+        "turfId": { "type": "string", "description": "Host turf ID." },
+        "ownerId": { "type": "string", "description": "Tournament owner UID." },
+        "teamName": { "type": "string", "description": "Registered squad name." },
+        "captainName": { "type": "string", "description": "Team captain name." },
+        "captainPhone": { "type": "string", "description": "Captain phone number (private)." },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"], "description": "Owner review state." },
+        "paid": { "type": "boolean", "description": "Whether entry fee payment is ticked." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp (FieldValue.serverTimestamp())." }
+      },
+      "required": ["userId", "tournamentId", "turfId", "ownerId", "teamName", "captainName", "captainPhone", "status", "paid", "createdAt"]
     }
   },
   "firestore": {
@@ -203,9 +367,13 @@
       "schema": { "$ref": "#/entities/TurfListing" },
       "description": "Shared turf directory; pending turfs visible only to owner and admin, verified turfs visible to players."
     },
+    "/turfs/{turfId}/day_schedules/{dateIso}": {
+      "schema": { "$ref": "#/entities/TurfDaySchedule" },
+      "description": "PII-free busy time ranges per day; readable by signed-in players, writable atomically by players for own booking or verified owner/admin."
+    },
     "/turfs/{turfId}/slots/{slotId}": {
       "schema": { "$ref": "#/entities/TurfSlot" },
-      "description": "Daily pitch slots under a verified turf; readable by signed-in players, writable only by verified turf owner or admin."
+      "description": "Legacy daily pitch slots under a verified turf; readable by signed-in players, writable only by verified turf owner or admin."
     },
     "/turfs/{turfId}/bookings/{bookingId}": {
       "schema": { "$ref": "#/entities/TurfVenueBooking" },
@@ -213,19 +381,43 @@
     },
     "/users/{userId}/bookings/{bookingId}": {
       "schema": { "$ref": "#/entities/TurfBooking" },
-      "description": "Turf reservations owned by the player."
+      "description": "Turf reservations owned by the player (never includes phone number)."
+    },
+    "/users/{userId}/quotas/{quotaId}": {
+      "schema": { "$ref": "#/entities/PlayerBookingQuota" },
+      "description": "Server-enforced active booking quota (bookings doc capped at 2 active future confirmed bookings)."
     },
     "/users/{userId}/registrations/{registrationId}": {
       "schema": { "$ref": "#/entities/TournamentRegistration" },
       "description": "Tournament entries owned by the player."
     },
-    "/users/{userId}/challenges/{challengeId}": {
-      "schema": { "$ref": "#/entities/MatchChallenge" },
-      "description": "Challenges created or joined by the player."
-    },
     "/users/{userId}/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/PlayerFavorite" },
       "description": "Bookmarked turfs and followed teams for the player."
+    },
+    "/challenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/Challenge" },
+      "description": "Shared match challenges (public match metadata only, strictly no phones)."
+    },
+    "/challenges/{challengeId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/ChallengeContact" },
+      "description": "Private captain phone numbers (host & accepted) readable only by host and accepting player once accepted."
+    },
+    "/challenge_quotas/{userId}": {
+      "schema": { "$ref": "#/entities/ChallengeQuota" },
+      "description": "Owner-only quota tracking up to 3 open challenges per player."
+    },
+    "/tournaments/{tournamentId}": {
+      "schema": { "$ref": "#/entities/TurfTournament" },
+      "description": "Single-source tournament documents; drafts/closed/cancelled hidden from players, open/ongoing/completed visible to players."
+    },
+    "/tournaments/{tournamentId}/registrations/{registrationId}": {
+      "schema": { "$ref": "#/entities/TeamTournamentRegistration" },
+      "description": "Team registrations with private captain phone numbers managed by the verified turf owner."
+    },
+    "/tournaments/{tournamentId}/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/TournamentMatch" },
+      "description": "Public knockout fixtures and results (no phones); readable for open/ongoing/completed tournaments, writable only by the verified turf owner or admin."
     }
   }
 }

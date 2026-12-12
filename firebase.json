@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-football-2365389f-47b8-47ea-b603-e402657ec448",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

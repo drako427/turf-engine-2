@@ -3,30 +3,46 @@ package com.example.ui.viewmodel
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.catalog.ActiveSlotSession
+import com.example.data.catalog.ComputedRouteData
 import com.example.data.catalog.GambianFootballCatalog
 import com.example.data.catalog.GambianSlotTimeHelper
+import com.example.data.catalog.GeoPoint
+import com.example.data.catalog.RouteProgressSnapshot
+import com.example.data.catalog.RouteTrackingEngine
+import com.example.data.catalog.RouteTravelMode
+import com.example.data.catalog.ServerClock
+import com.example.data.model.Challenge
+import com.example.data.model.ChallengeContact
 import com.example.data.model.FootballTeam
-import com.example.data.model.MatchChallenge
 import com.example.data.model.OsmPitch
 import com.example.data.model.OsmPlaceSuggestion
 import com.example.data.model.PlayerFavorite
 import com.example.data.model.PlayerProfile
-import com.example.data.model.SeedChallenge
+import com.example.data.model.TeamTournamentRegistration
 import com.example.data.model.Tournament
+import com.example.data.model.TournamentMatch
 import com.example.data.model.TournamentRegistration
 import com.example.data.model.TurfBooking
+import com.example.data.model.TurfDaySchedule
 import com.example.data.model.TurfListing
+import com.example.data.model.TurfOpeningHours
 import com.example.data.model.TurfSlot
+import com.example.data.model.TurfTournament
 import com.example.data.model.TurfVenue
 import com.example.data.model.TurfVenueBooking
+import com.example.data.remote.AppErrorMapper
+import com.example.data.remote.OpenRouteService
 import com.example.data.remote.OpenStreetMapService
 import com.example.data.repository.FootballHubRepository
+import com.example.ui.components.MapTileConfig
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,6 +58,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 sealed interface UiState<out T> {
   data object Loading : UiState<Nothing>
@@ -65,9 +83,9 @@ data class OsmMapState(
   val placeSuggestions: List<OsmPlaceSuggestion> = emptyList(),
   val isSearchingPlaces: Boolean = false,
   val selectedOsmPitchId: String? = null,
-  val playerAnchorLat: Double = 13.4549,
-  val playerAnchorLon: Double = -16.5790,
-  val playerAnchorLabel: String = "Banjul",
+  val playerAnchorLat: Double = GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.latitude,
+  val playerAnchorLon: Double = GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.longitude,
+  val playerAnchorLabel: String = "Serrekunda / Banjul",
   val usingLiveGps: Boolean = false,
   val cameraTarget: MapCameraTarget? = null,
 )
@@ -76,15 +94,28 @@ data class FootballHubUiControls(
   val selectedCity: String = "Banjul",
   val searchQuery: String = "",
   val selectedMapFilter: String = "All Turfs",
-  val selectedTurfId: String = GambianFootballCatalog.turfs.first().id,
-  val selectedTournamentTab: String = "Ongoing",
-  val selectedChallengeTab: String = "Open",
+  val selectedTurfId: String = "",
+  val selectedTournamentTab: String = "Open",
+  val selectedFeedFilter: String = "All", // All | Tournaments | Challenges
   val selectedTeamId: String = GambianFootballCatalog.teams.first().id,
-  val competitionsSubTab: Int = 0, // 0 = Tournaments, 1 = Challenges
-  val prefillChallengeTurf: String? = null,
+  val openCreateChallengeRequested: Boolean = false,
+  val prefillChallengeTurfName: String? = null,
+  val prefillChallengeArea: String? = null,
   val isActionBusy: Boolean = false,
   val statusMessage: String? = null,
   val codeRejectedAtOnboarding: Boolean = false,
+)
+
+data class ActiveMapRouteState(
+  val selectedMode: RouteTravelMode = RouteTravelMode.WALK,
+  val route: ComputedRouteData? = null,
+  val progress: RouteProgressSnapshot? = null,
+  val isLoading: Boolean = false,
+  val fitNonce: Long = 0L,
+  val statusTurfId: String? = null,
+  val statusMessage: String? = null,
+  val arrivedBannerVisible: Boolean = false,
+  val lastRecalculatedAtMillis: Long? = null,
 )
 
 class FootballHubViewModel(
@@ -99,8 +130,22 @@ class FootballHubViewModel(
   private val _osmState = MutableStateFlow(OsmMapState())
   val osmState: StateFlow<OsmMapState> = _osmState.asStateFlow()
 
+  private val _routeState = MutableStateFlow(ActiveMapRouteState())
+  val routeState: StateFlow<ActiveMapRouteState> = _routeState.asStateFlow()
+
+  private val _liveGoalHistory = MutableStateFlow<Map<String, List<Pair<Int, Int>>>>(emptyMap())
+  val liveGoalHistory: StateFlow<Map<String, List<Pair<Int, Int>>>> = _liveGoalHistory.asStateFlow()
+
+  private val _optimisticLiveScores = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
+  val optimisticLiveScores: StateFlow<Map<String, Pair<Int, Int>>> = _optimisticLiveScores.asStateFlow()
+
+  private val liveScoreMutex = Mutex()
+  private val liveInFlightCounts = mutableMapOf<String, Int>()
+  private val lastKnownLiveScores = mutableMapOf<String, Pair<Int, Int>>()
+
   private var placeSearchJob: Job? = null
   private var overpassJob: Job? = null
+  private var routeRequestJob: Job? = null
 
   val profileState: StateFlow<UiState<PlayerProfile?>> =
     repository
@@ -142,12 +187,40 @@ class FootballHubViewModel(
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-  val challengesState: StateFlow<UiState<List<MatchChallenge>>> =
-    repository
-      .observeChallenges(currentUserId)
-      .map<List<MatchChallenge>, UiState<List<MatchChallenge>>> { UiState.Success(it) }
+  private val _homeTodaySchedulesCache = MutableStateFlow<Map<String, TurfDaySchedule?>>(emptyMap())
+  val homeTodaySchedulesCache: StateFlow<Map<String, TurfDaySchedule?>> = _homeTodaySchedulesCache.asStateFlow()
+
+  private val _isHomeRefreshing = MutableStateFlow(false)
+  val isHomeRefreshing: StateFlow<Boolean> = _isHomeRefreshing.asStateFlow()
+
+  private val _homeRefreshNonce = MutableStateFlow(0L)
+  val homeRefreshNonce: StateFlow<Long> = _homeRefreshNonce.asStateFlow()
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val openChallengesState: StateFlow<UiState<List<Challenge>>> =
+    _homeRefreshNonce
+      .flatMapLatest { repository.observeOpenChallenges(currentUserId) }
+      .map<List<Challenge>, UiState<List<Challenge>>> { UiState.Success(it) }
       .catch { error ->
         emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load challenges")))
+      }
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+  val myPostedChallengesState: StateFlow<UiState<List<Challenge>>> =
+    repository
+      .observeMyPostedChallenges(currentUserId)
+      .map<List<Challenge>, UiState<List<Challenge>>> { UiState.Success(it) }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load your posted challenges")))
+      }
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+  val myAcceptedChallengesState: StateFlow<UiState<List<Challenge>>> =
+    repository
+      .observeMyAcceptedChallenges(currentUserId)
+      .map<List<Challenge>, UiState<List<Challenge>>> { UiState.Success(it) }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load accepted challenges")))
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
@@ -158,21 +231,11 @@ class FootballHubViewModel(
       .catch { error -> emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load favorites"))) }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-  private val _homeTodaySlotsCache = MutableStateFlow<Map<String, List<TurfSlot>>>(emptyMap())
-  val homeTodaySlotsCache: StateFlow<Map<String, List<TurfSlot>>> = _homeTodaySlotsCache.asStateFlow()
-
-  private val _isHomeRefreshing = MutableStateFlow(false)
-  val isHomeRefreshing: StateFlow<Boolean> = _isHomeRefreshing.asStateFlow()
-
-  private val _homeRefreshNonce = MutableStateFlow(0L)
-  val homeRefreshNonce: StateFlow<Long> = _homeRefreshNonce.asStateFlow()
-
+  // Single shared Firestore listener for verified turfs reused across Home feed and Play Map
   @OptIn(ExperimentalCoroutinesApi::class)
-  private val sharedVerifiedListingsFlow: Flow<List<TurfListing>> =
-    _homeRefreshNonce.flatMapLatest { repository.observeVerifiedTurfListings() }
-
   val homeVerifiedListingsState: StateFlow<UiState<List<TurfListing>>> =
-    sharedVerifiedListingsFlow
+    _homeRefreshNonce
+      .flatMapLatest { repository.observeVerifiedTurfListings() }
       .map<List<TurfListing>, UiState<List<TurfListing>>> { listings ->
         UiState.Success(
           listings
@@ -185,26 +248,19 @@ class FootballHubViewModel(
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
-  private val remoteVerifiedListings: StateFlow<List<TurfListing>> =
-    sharedVerifiedListingsFlow
-      .catch { emit(emptyList()) }
-      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
-
   val remoteVerifiedTurfIds: StateFlow<Set<String>> =
-    remoteVerifiedListings
-      .map { list -> list.map { it.id }.toSet() }
+    homeVerifiedListingsState
+      .map { state -> (state as? UiState.Success)?.data?.map { it.id }?.toSet().orEmpty() }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptySet())
 
-  val verifiedTurfs: StateFlow<List<TurfVenue>> =
-    remoteVerifiedListings
-      .map { remoteListings ->
-        (remoteListings.map { it.toTurfVenue() } + GambianFootballCatalog.turfs).distinctBy { it.id }
+  val mapVerifiedListings: StateFlow<List<TurfListing>> =
+    homeVerifiedListingsState
+      .map { state ->
+        (state as? UiState.Success)?.data
+          ?.filter { it.verificationStatus == "verified" && it.hasValidCoordinates() }
+          .orEmpty()
       }
-      .stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-        GambianFootballCatalog.turfs,
-      )
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
   val ownerTurfsState: StateFlow<UiState<List<TurfListing>>> =
     repository
@@ -226,30 +282,30 @@ class FootballHubViewModel(
       .distinctUntilChanged()
 
   @OptIn(ExperimentalCoroutinesApi::class)
-  val ownerTodayNowSlots: StateFlow<List<TurfSlot>> =
+  val ownerTodaySchedule: StateFlow<TurfDaySchedule?> =
     verifiedOwnerTurfIdFlow
       .flatMapLatest { turfId ->
-        if (turfId == null) flowOf(emptyList())
+        if (turfId == null) flowOf(null)
         else {
           repository
-            .observeTurfSlots(turfId, GambianSlotTimeHelper.todayIsoDateGmt())
-            .catch { emit(emptyList()) }
+            .observeDaySchedule(turfId, GambianSlotTimeHelper.todayIsoDateGmt())
+            .catch { emit(null) }
         }
       }
-      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
 
   @OptIn(ExperimentalCoroutinesApi::class)
-  val ownerSelectedDateSlotsState: StateFlow<UiState<List<TurfSlot>>> =
+  val ownerSelectedDateScheduleState: StateFlow<UiState<TurfDaySchedule?>> =
     combine(verifiedOwnerTurfIdFlow, _selectedOwnerDateIso) { turfId, dateIso -> turfId to dateIso }
       .flatMapLatest { (turfId, dateIso) ->
         if (turfId == null) {
-          flowOf(UiState.Success(emptyList()))
+          flowOf(UiState.Success(null))
         } else {
           repository
-            .observeTurfSlots(turfId, dateIso)
-            .map<List<TurfSlot>, UiState<List<TurfSlot>>> { UiState.Success(it) }
+            .observeDaySchedule(turfId, dateIso)
+            .map<TurfDaySchedule?, UiState<TurfDaySchedule?>> { UiState.Success(it) }
             .catch { error ->
-              emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load daily slots")))
+              emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load schedule")))
             }
         }
       }
@@ -272,22 +328,53 @@ class FootballHubViewModel(
       }
       .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
 
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val ownerTournamentsState: StateFlow<UiState<List<TurfTournament>>> =
+    verifiedOwnerTurfIdFlow
+      .flatMapLatest { turfId ->
+        if (turfId == null) {
+          flowOf(UiState.Success(emptyList()))
+        } else {
+          repository
+            .observeOwnerTournaments(currentUserId)
+            .map<List<TurfTournament>, UiState<List<TurfTournament>>> { UiState.Success(it) }
+            .catch { error ->
+              emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load tournaments")))
+            }
+        }
+      }
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  val publicTournamentsState: StateFlow<UiState<List<TurfTournament>>> =
+    _homeRefreshNonce
+      .flatMapLatest { repository.observePublicTournaments() }
+      .map<List<TurfTournament>, UiState<List<TurfTournament>>> { UiState.Success(it) }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load tournaments")))
+      }
+      .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+
   init {
-    if (!isOwnerEntryMode) {
-      viewModelScope.launch {
+    viewModelScope.launch {
+      repository.calibrateServerClock()
+      if (!isOwnerEntryMode) {
         // Seed initial player record only if missing; never overwrite or pre-create in Owner Mode
         val displayName = Firebase.auth.currentUser?.displayName
         repository.ensurePlayerProfile(displayName)
+        repository.cleanupFreedBookingQuota()
+        repository.cleanupFreedChallengeQuota()
       }
     }
-    // Warm up Greater Banjul / Serrekunda OSM pitches on launch
-    loadOsmPitchesForBounds(13.34, -16.76, 13.49, -16.55)
   }
 
   fun ensurePlayerAccountSeeded() {
     viewModelScope.launch {
+      repository.calibrateServerClock()
       val displayName = Firebase.auth.currentUser?.displayName
       repository.ensurePlayerProfile(displayName)
+      repository.cleanupFreedBookingQuota()
+      repository.cleanupFreedChallengeQuota()
     }
   }
 
@@ -312,49 +399,59 @@ class FootballHubViewModel(
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.submitOwnerOnboarding(
-          membershipCode = membershipCode,
-          ownerName = ownerName,
-          contactPhone = contactPhone,
-          turfName = turfName,
-          area = area,
-          pricePerHour = pricePerHour,
-          primaryFormat = primaryFormat,
-          hasFloodlights = hasFloodlights,
-          description = description,
-          latitude = latitude,
-          longitude = longitude,
-          facilities = facilities,
-          openTime = openTime,
-          closeTime = closeTime,
-          photos = photos,
-        )
-      var isPermissionDenied = false
-      val errorMsg =
-        result.exceptionOrNull()?.let { err ->
-          val fsError =
-            generateSequence(err) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-          if (fsError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-            isPermissionDenied = true
-            "Invalid membership code. Visit or contact admin."
-          } else {
-            err.localizedMessage ?: "Could not complete owner onboarding."
-          }
-        }
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          codeRejectedAtOnboarding = isPermissionDenied,
-          statusMessage =
-            if (result.isSuccess) {
-              "Turf submitted! Pending admin verification."
+      try {
+        val result =
+          repository.submitOwnerOnboarding(
+            membershipCode = membershipCode,
+            ownerName = ownerName,
+            contactPhone = contactPhone,
+            turfName = turfName,
+            area = area,
+            pricePerHour = pricePerHour,
+            primaryFormat = primaryFormat,
+            hasFloodlights = hasFloodlights,
+            description = description,
+            latitude = latitude,
+            longitude = longitude,
+            facilities = facilities,
+            openTime = openTime,
+            closeTime = closeTime,
+            photos = photos,
+          )
+        var isPermissionDenied = false
+        val errorMsg =
+          result.exceptionOrNull()?.let { err ->
+            val fsError =
+              generateSequence(err) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              AppErrorMapper.logError(TAG, "submitOwnerOnboarding", err)
+              isPermissionDenied = true
+              "Invalid membership code. Visit or contact admin."
             } else {
-              errorMsg
-            },
-        )
+              AppErrorMapper.toUserMessage(err, TAG, "submitOwnerOnboarding")
+            }
+          }
+        _controls.update {
+          it.copy(
+            codeRejectedAtOnboarding = isPermissionDenied,
+            statusMessage =
+              if (result.isSuccess) {
+                "Turf submitted! Pending admin verification."
+              } else {
+                errorMsg
+              },
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "submitOwnerOnboarding"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
@@ -364,41 +461,44 @@ class FootballHubViewModel(
   }
 
   @OptIn(ExperimentalCoroutinesApi::class)
-  fun observePlayerLiveSlotsToday(turfId: String): Flow<List<TurfSlot>> =
+  fun observePlayerDaySchedule(turfId: String, dateIso: String): Flow<TurfDaySchedule?> =
     remoteVerifiedTurfIds
       .map { ids -> ids.contains(turfId) }
       .distinctUntilChanged()
       .flatMapLatest { isRemote ->
         if (!isRemote) {
-          flowOf(emptyList())
+          flowOf(null)
         } else {
           repository
-            .observeTurfSlots(turfId, GambianSlotTimeHelper.todayIsoDateGmt())
-            .catch { emit(emptyList()) }
+            .observeDaySchedule(turfId, dateIso)
+            .catch { emit(null) }
         }
       }
+
+  fun observePlayerLiveScheduleToday(turfId: String): Flow<TurfDaySchedule?> =
+    observePlayerDaySchedule(turfId, GambianSlotTimeHelper.todayIsoDateGmt())
 
   suspend fun collectVisibleHomeTurfSlots(turfId: String) {
     val todayIso = GambianSlotTimeHelper.todayIsoDateGmt()
     repository
-      .observeTurfSlots(turfId, todayIso)
-      .catch { /* keep existing cached slots if offline */ }
-      .collect { slots ->
-        _homeTodaySlotsCache.update { current ->
-          current + (turfId to slots)
+      .observeDaySchedule(turfId, todayIso)
+      .catch { /* keep existing cached schedule if offline */ }
+      .collect { schedule ->
+        _homeTodaySchedulesCache.update { current ->
+          current + (turfId to schedule)
         }
       }
   }
 
   fun prefetchTodaySlotsOnceForFilter(turfs: List<TurfListing>) {
     val todayIso = GambianSlotTimeHelper.todayIsoDateGmt()
-    val cached = _homeTodaySlotsCache.value
-    val missing = turfs.filter { !cached.containsKey(it.id) }
+    val cachedSchedules = _homeTodaySchedulesCache.value
+    val missing = turfs.filter { !cachedSchedules.containsKey(it.id) }
     if (missing.isEmpty()) return
     viewModelScope.launch {
       missing.forEach { turf ->
-        repository.fetchTurfSlotsOnce(turf.id, todayIso).onSuccess { slots ->
-          _homeTodaySlotsCache.update { it + (turf.id to slots) }
+        repository.fetchDayScheduleOnce(turf.id, todayIso).onSuccess { schedule ->
+          _homeTodaySchedulesCache.update { it + (turf.id to schedule) }
         }
       }
     }
@@ -412,8 +512,8 @@ class FootballHubViewModel(
         _homeRefreshNonce.value = System.nanoTime()
         val todayIso = GambianSlotTimeHelper.todayIsoDateGmt()
         visibleTurfIds.forEach { turfId ->
-          repository.fetchTurfSlotsOnce(turfId, todayIso).onSuccess { slots ->
-            _homeTodaySlotsCache.update { it + (turfId to slots) }
+          repository.fetchDayScheduleOnce(turfId, todayIso).onSuccess { schedule ->
+            _homeTodaySchedulesCache.update { it + (turfId to schedule) }
           }
         }
         delay(350L)
@@ -429,13 +529,13 @@ class FootballHubViewModel(
 
   fun initializeOwnerDay(turf: TurfListing, dateIso: String) {
     viewModelScope.launch {
+      if (!ServerClock.isSynced()) {
+        repository.calibrateServerClock()
+      }
       repository.ensureTurfScheduleDefaults(turf.id)
-      repository.ensureSlotsForDate(
+      repository.initializeOwnerDaySchedule(
         turfId = turf.id,
         dateIso = dateIso,
-        openTime = turf.effectiveOpenTime(),
-        closeTime = turf.effectiveCloseTime(),
-        slotMinutes = turf.effectiveSlotMinutes(),
       )
     }
   }
@@ -454,41 +554,80 @@ class FootballHubViewModel(
     slotMinutes: Long,
     photos: List<String>,
     description: String,
+    maxBookingMinutes: Long = GambianSlotTimeHelper.DEFAULT_MAX_BOOKING_MINUTES,
+    onResult: (Result<Unit>) -> Unit = {},
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.saveTurfDetails(
-          turfId = turfId,
-          turfName = turfName,
-          address = address,
-          latitude = latitude,
-          longitude = longitude,
-          pricePerHour = pricePerHour,
-          primaryFormat = primaryFormat,
-          facilities = facilities,
-          openTime = openTime,
-          closeTime = closeTime,
-          slotMinutes = slotMinutes,
-          photos = photos,
-          description = description,
-        )
-      if (result.isSuccess) {
-        repository.ensureSlotsForDate(
-          turfId = turfId,
-          dateIso = _selectedOwnerDateIso.value,
-          openTime = openTime,
-          closeTime = closeTime,
-          slotMinutes = slotMinutes,
-        )
+      try {
+        val result =
+          repository.saveTurfDetails(
+            turfId = turfId,
+            turfName = turfName,
+            address = address,
+            latitude = latitude,
+            longitude = longitude,
+            pricePerHour = pricePerHour,
+            primaryFormat = primaryFormat,
+            facilities = facilities,
+            openTime = openTime,
+            closeTime = closeTime,
+            slotMinutes = slotMinutes,
+            photos = photos,
+            description = description,
+            maxBookingMinutes = maxBookingMinutes,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Turf details saved."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "saveOwnerTurfDetails"),
+          )
+        }
+        onResult(result)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "saveOwnerTurfDetails"))
+        }
+        onResult(Result.failure(e))
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Turf details saved."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to save turf details.",
-        )
+    }
+  }
+
+  fun updateOwnerTurfOpeningHours(
+    turfId: String,
+    openingHours: TurfOpeningHours,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result =
+          repository.updateTurfOpeningHours(
+            turfId = turfId,
+            openingHours = openingHours,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Opening hours updated."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "updateOwnerTurfOpeningHours"),
+          )
+        }
+        onResult(result)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "updateOwnerTurfOpeningHours"))
+        }
+        onResult(Result.failure(e))
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
@@ -499,186 +638,438 @@ class FootballHubViewModel(
     closeTime: String,
     slotMinutes: Long,
     pricePerHour: Long,
+    maxBookingMinutes: Long = GambianSlotTimeHelper.DEFAULT_MAX_BOOKING_MINUTES,
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.updateTurfSettings(
-          turfId = turfId,
-          openTime = openTime,
-          closeTime = closeTime,
-          slotMinutes = slotMinutes,
-          pricePerHour = pricePerHour,
-        )
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Turf settings updated."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to update settings.",
-        )
+      try {
+        val result =
+          repository.updateTurfSettings(
+            turfId = turfId,
+            openTime = openTime,
+            closeTime = closeTime,
+            slotMinutes = slotMinutes,
+            pricePerHour = pricePerHour,
+            maxBookingMinutes = maxBookingMinutes,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Turf settings updated."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "updateOwnerTurfSettings"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "updateOwnerTurfSettings"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun createOwnerSessionBooking(
+
+  // =========================================================================
+  // FLEXIBLE AVAILABILITY & LIVE SESSION METHODS (day_schedules)
+  // =========================================================================
+
+  fun createFlexiblePlayerBooking(
+    turf: TurfVenue,
+    dateIso: String,
+    dateLabel: String,
+    startMinute: Int,
+    durationMinutes: Int,
+    customerName: String,
+    customerPhone: String,
+    onResult: (Result<String>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<String>? = null
+      try {
+        val result =
+          repository.createPlayerFlexibleBooking(
+            turf = turf,
+            dateIso = dateIso,
+            dateLabel = dateLabel,
+            startMinute = startMinute,
+            durationMinutes = durationMinutes,
+            customerName = customerName,
+            customerPhone = customerPhone,
+          )
+        val startLabel =
+          GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(startMinute))
+        val endLabel =
+          GambianSlotTimeHelper.formatHhMmTo12Hour(
+            GambianSlotTimeHelper.minutesToHhMm(startMinute + durationMinutes)
+          )
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(
+              statusMessage = "Booked ${turf.name} for $dateLabel • $startLabel–$endLabel GMT",
+            )
+          }
+        } else {
+          // Popup displays the calm friendly error directly; log full cause for debugging.
+          AppErrorMapper.logError(TAG, "createFlexiblePlayerBooking", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "createFlexiblePlayerBooking", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
+    }
+  }
+
+  fun cancelPlayerBooking(booking: TurfBooking) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.cancelPlayerFlexibleBooking(booking)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Booking cancelled."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "cancelPlayerBooking"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "cancelPlayerBooking"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun createOwnerFlexibleSessionBooking(
     turfId: String,
     dateIso: String,
-    coveredSlots: List<TurfSlot>,
     customerName: String,
     phone: String,
-    startTime: String,
-    endTime: String,
-    hours: Double,
+    startMinute: Int,
+    durationMinutes: Int,
     totalPrice: Long,
     paymentMethod: String,
     startNow: Boolean,
+    capEndsAtMillis: Long? = null,
+    delayNextBookingId: String? = null,
+    delayedNextStartMillis: Long? = null,
+    delayedNextEndMillis: Long? = null,
     onResult: (Result<String>) -> Unit,
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.createSessionBooking(
-          turfId = turfId,
-          dateIso = dateIso,
-          coveredSlots = coveredSlots,
-          customerName = customerName,
-          phone = phone,
-          startTime = startTime,
-          endTime = endTime,
-          hours = hours,
-          totalPrice = totalPrice,
-          paymentMethod = paymentMethod,
-          startNow = startNow,
-        )
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) {
-              if (startNow) "Session started for $customerName!"
-              else "Booking confirmed for $customerName (${GambianSlotTimeHelper.formatHhMmTo12Hour(startTime)})."
-            } else {
-              null
-            },
-        )
+      var deliveredResult: Result<String>? = null
+      try {
+        val result =
+          repository.createFlexibleSessionBooking(
+            turfId = turfId,
+            dateIso = dateIso,
+            customerName = customerName,
+            phone = phone,
+            startMinute = startMinute,
+            durationMinutes = durationMinutes,
+            totalPrice = totalPrice,
+            paymentMethod = paymentMethod,
+            startNow = startNow,
+            capEndsAtMillis = capEndsAtMillis,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
+          )
+        val startLabel =
+          GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(startMinute))
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(
+              statusMessage =
+                when {
+                  delayNextBookingId != null -> "Session started for $customerName & next booking shifted."
+                  startNow -> "Session started for $customerName!"
+                  else -> "Booking confirmed for $customerName ($startLabel)."
+                },
+            )
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "createOwnerFlexibleSessionBooking", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "createOwnerFlexibleSessionBooking", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
-      onResult(result)
+      deliveredResult?.let(onResult)
     }
   }
 
-  fun createOwnerWalkInBooking(
+  fun startOwnerFlexibleSession(
     turfId: String,
-    slot: TurfSlot,
-    guestName: String,
-    guestPhone: String,
-    pricePerHour: Long = 450L,
+    dateIso: String,
+    rangeId: String,
+    capEndsAtMillis: Long? = null,
+    delayNextBookingId: String? = null,
+    delayedNextStartMillis: Long? = null,
+    delayedNextEndMillis: Long? = null,
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.createWalkInBooking(turfId, slot, guestName, guestPhone, pricePerHour)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) {
-              "Walk-in booked for ${GambianSlotTimeHelper.formatHhMmTo12Hour(slot.startTime)}."
-            } else {
-              result.exceptionOrNull()?.localizedMessage ?: "Could not add walk-in booking."
-            },
-        )
+      try {
+        val result =
+          repository.startFlexibleSession(
+            turfId = turfId,
+            dateIso = dateIso,
+            rangeId = rangeId,
+            capEndsAtMillis = capEndsAtMillis,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) {
+                if (delayNextBookingId != null) "Session started & next booking delayed."
+                else "Session started!"
+              } else {
+                AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "startOwnerFlexibleSession")
+              },
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "startOwnerFlexibleSession"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun blockOwnerSlot(turfId: String, slotId: String) {
+  fun extendOwnerFlexibleSession(
+    turfId: String,
+    dateIso: String,
+    rangeId: String,
+    extendMinutes: Int = 30,
+    delayNextBookingId: String? = null,
+    delayedNextStartMillis: Long? = null,
+    delayedNextEndMillis: Long? = null,
+  ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.blockSlot(turfId, slotId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Slot blocked."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to block slot.",
-        )
+      try {
+        val result =
+          repository.extendFlexibleSession(
+            turfId = turfId,
+            dateIso = dateIso,
+            rangeId = rangeId,
+            extendMinutes = extendMinutes,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              result.fold(
+                onSuccess = { newEnd ->
+                  val endLabel = GambianSlotTimeHelper.formatEpochMillisTo12HourGmt(newEnd)
+                  if (delayNextBookingId != null) {
+                    "Extended +$extendMinutes min (ends $endLabel) & next booking shifted."
+                  } else {
+                    "Extended +$extendMinutes min (ends $endLabel)."
+                  }
+                },
+                onFailure = { err ->
+                  AppErrorMapper.toUserMessage(err, TAG, "extendOwnerFlexibleSession")
+                },
+              ),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "extendOwnerFlexibleSession"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun unblockOwnerSlot(turfId: String, slotId: String) {
+  fun endOwnerFlexibleSessionEarly(turfId: String, dateIso: String, rangeId: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.unblockSlot(turfId, slotId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Slot unblocked."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to unblock slot.",
-        )
+      try {
+        val result = repository.endFlexibleSessionEarly(turfId, dateIso, rangeId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Session ended. Remaining time is free now."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "endOwnerFlexibleSessionEarly"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "endOwnerFlexibleSessionEarly"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun startOwnerSlotSession(turfId: String, slotsToStart: List<TurfSlot>, bookingId: String?) {
-    viewModelScope.launch {
-      _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.startSlotSession(turfId, slotsToStart, bookingId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Session started!"
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to start session.",
-        )
-      }
-    }
-  }
-
-  fun endOwnerSession(turfId: String, slotsToFree: List<TurfSlot>, bookingId: String?) {
-    viewModelScope.launch {
-      _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.endSession(turfId, slotsToFree, bookingId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Session ended. Slots are available again."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to end session.",
-        )
-      }
-    }
-  }
-
-  fun autoCompleteExpiredSessions(turfId: String, slots: List<TurfSlot>, nowMillis: Long) {
-    val expired = GambianSlotTimeHelper.findExpiredInProgressSessions(slots, nowMillis)
+  fun autoCompleteExpiredFlexibleSessions(
+    turfId: String,
+    dateIso: String,
+    schedule: TurfDaySchedule?,
+    nowMillis: Long,
+  ) {
+    val activeRanges = schedule?.ranges?.values?.toList().orEmpty()
+    if (activeRanges.isEmpty()) return
+    val candidateNow = if (ServerClock.isSynced()) ServerClock.nowMillis() else nowMillis
+    val expired = GambianSlotTimeHelper.findExpiredBusyRanges(activeRanges, candidateNow)
     if (expired.isEmpty()) return
-    expired.forEach { session ->
-      val key = "${turfId}_${session.bookingId ?: session.slots.firstOrNull()?.id.orEmpty()}"
-      if (autoCompletingSessionKeys.add(key)) {
-        viewModelScope.launch {
-          try {
-            repository.endSession(turfId, session.slots, session.bookingId)
-          } finally {
-            autoCompletingSessionKeys.remove(key)
+    val key = "flex_${turfId}_${dateIso}_${expired.joinToString("_") { it.id }}"
+    if (autoCompletingSessionKeys.add(key)) {
+      viewModelScope.launch {
+        try {
+          val verifiedServerNow =
+            if (!ServerClock.isSynced()) repository.calibrateServerClock() else ServerClock.nowMillis()
+          val confirmedIds =
+            GambianSlotTimeHelper.findExpiredBusyRanges(activeRanges, verifiedServerNow).map { it.id }
+          if (confirmedIds.isNotEmpty()) {
+            repository.autoCompleteExpiredFlexibleSessions(turfId, dateIso, confirmedIds)
           }
+        } finally {
+          autoCompletingSessionKeys.remove(key)
         }
       }
     }
   }
 
-  fun markOwnerSlotNoShow(turfId: String, slotsToFree: List<TurfSlot>, bookingId: String?) {
+  fun blockOwnerFlexibleRange(turfId: String, dateIso: String, startMinute: Int, endMinute: Int) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.markSlotNoShow(turfId, slotsToFree, bookingId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Marked as no-show; slot is available again."
-            else result.exceptionOrNull()?.localizedMessage ?: "Failed to update slot.",
-        )
+      try {
+        val result = repository.blockFlexibleRange(turfId, dateIso, startMinute, endMinute)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Time range blocked."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "blockOwnerFlexibleRange"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "blockOwnerFlexibleRange"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun unblockOwnerFlexibleRange(turfId: String, dateIso: String, rangeId: String) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.unblockFlexibleRange(turfId, dateIso, rangeId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Time range unblocked."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "unblockOwnerFlexibleRange"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "unblockOwnerFlexibleRange"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun cancelOwnerFlexibleBooking(
+    turfId: String,
+    dateIso: String,
+    rangeId: String,
+    cancelReason: String = "",
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.ownerCancelFlexibleBooking(turfId, dateIso, rangeId, cancelReason)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Booking cancelled; time is free again."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "cancelOwnerFlexibleBooking"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "cancelOwnerFlexibleBooking"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun markOwnerFlexibleBookingNoShow(
+    turfId: String,
+    dateIso: String,
+    rangeId: String,
+    cancelReason: String = "",
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.markFlexibleBookingNoShow(turfId, dateIso, rangeId, cancelReason)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Marked as no-show; time is free again."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "markOwnerFlexibleBookingNoShow"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "markOwnerFlexibleBookingNoShow"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
@@ -700,50 +1091,57 @@ class FootballHubViewModel(
       }
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.completeOnboarding(
-          displayName = displayName,
-          handle = handle,
-          city = city,
-          position = position,
-          favoriteTeamId = favoriteTeamId,
-        )
-      _osmState.update {
-        it.copy(
-          playerAnchorLat = resolvedPoint.latitude,
-          playerAnchorLon = resolvedPoint.longitude,
-          playerAnchorLabel = city.ifBlank { "Banjul" },
-          usingLiveGps = false,
-          placeSuggestions = emptyList(),
-          cameraTarget =
-            MapCameraTarget(
-              latitude = resolvedPoint.latitude,
-              longitude = resolvedPoint.longitude,
-              zoom = 12.2,
-            ),
-        )
-      }
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          selectedCity = city.ifBlank { it.selectedCity },
-          selectedTeamId =
-            if (favoriteTeamId != "free_agent") favoriteTeamId else it.selectedTeamId,
-          statusMessage =
-            if (result.isSuccess) "Welcome to Football Hub, $displayName!"
-            else "Could not save profile: ${result.exceptionOrNull()?.localizedMessage ?: "Error"}",
-        )
+      try {
+        val result =
+          repository.completeOnboarding(
+            displayName = displayName,
+            handle = handle,
+            city = city,
+            position = position,
+            favoriteTeamId = favoriteTeamId,
+          )
+        _osmState.update {
+          it.copy(
+            playerAnchorLat = resolvedPoint.latitude,
+            playerAnchorLon = resolvedPoint.longitude,
+            playerAnchorLabel = city.ifBlank { "Banjul" },
+            usingLiveGps = false,
+            placeSuggestions = emptyList(),
+            cameraTarget =
+              MapCameraTarget(
+                latitude = resolvedPoint.latitude,
+                longitude = resolvedPoint.longitude,
+                zoom = 12.2,
+              ),
+          )
+        }
+        _controls.update {
+          it.copy(
+            selectedCity = city.ifBlank { it.selectedCity },
+            selectedTeamId =
+              if (favoriteTeamId != "free_agent") favoriteTeamId else it.selectedTeamId,
+            statusMessage =
+              if (result.isSuccess) "Welcome to Football Hub, $displayName!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "completeOnboarding"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "completeOnboarding"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  private fun unwrapFirestoreMessage(error: Throwable, fallback: String): String {
+  private fun unwrapFirestoreMessage(error: Throwable, context: String): String {
     val firestoreError =
       generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
     if (firestoreError == null && error is CancellationException) throw error
-    val root = firestoreError ?: error
-    Log.w(TAG, fallback, root)
-    return root.message ?: fallback
+    return AppErrorMapper.toUserMessage(error, TAG, context)
   }
 
   fun selectCity(city: String) {
@@ -828,6 +1226,7 @@ class FootballHubViewModel(
     north: Double,
     east: Double,
   ) {
+    if (!MapTileConfig.ENABLE_OSM_PITCHES) return
     overpassJob?.cancel()
     overpassJob =
       viewModelScope.launch {
@@ -848,11 +1247,12 @@ class FootballHubViewModel(
               )
             }
           },
-          onFailure = {
+          onFailure = { err ->
+            val friendly = AppErrorMapper.toUserMessage(err, TAG, "loadOsmPitchesForBounds")
             _osmState.update { state ->
               state.copy(
                 isLoadingPitches = false,
-                osmErrorNote = "OSM live sync paused",
+                osmErrorNote = friendly,
               )
             }
           },
@@ -865,22 +1265,55 @@ class FootballHubViewModel(
     longitude: Double,
     label: String,
     isGps: Boolean,
+    moveCamera: Boolean = true,
   ) {
-    _osmState.update {
-      it.copy(
+    val nearGambia =
+      GambianFootballCatalog.haversineDistanceKmExact(
+        latitude,
+        longitude,
+        GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.latitude,
+        GambianFootballCatalog.DEFAULT_GAMBIA_CENTER.longitude,
+      ) <= 50.0
+    val shouldLoadOsm = moveCamera || nearGambia
+    _osmState.update { state ->
+      state.copy(
         playerAnchorLat = latitude,
         playerAnchorLon = longitude,
         playerAnchorLabel = label,
         usingLiveGps = isGps,
-        cameraTarget = MapCameraTarget(latitude, longitude, 13.4),
+        cameraTarget =
+          if (moveCamera) MapCameraTarget(latitude, longitude, 14.2) else state.cameraTarget,
       )
     }
-    loadOsmPitchesForBounds(
-      south = latitude - 0.07,
-      west = longitude - 0.07,
-      north = latitude + 0.07,
-      east = longitude + 0.07,
-    )
+    if (shouldLoadOsm) {
+      loadOsmPitchesForBounds(
+        south = latitude - 0.07,
+        west = longitude - 0.07,
+        north = latitude + 0.07,
+        east = longitude + 0.07,
+      )
+    }
+  }
+
+  fun ensureInitialOsmPitchesLoaded() {
+    if (!MapTileConfig.ENABLE_OSM_PITCHES) return
+    if (_osmState.value.osmPitches.isEmpty() && !_osmState.value.isLoadingPitches) {
+      loadOsmPitchesForBounds(13.34, -16.76, 13.49, -16.55)
+    }
+  }
+
+  fun setMapLocationDeniedFallback() {
+    val fallback = GambianFootballCatalog.DEFAULT_GAMBIA_CENTER
+    _osmState.update {
+      it.copy(
+        playerAnchorLat = fallback.latitude,
+        playerAnchorLon = fallback.longitude,
+        playerAnchorLabel = "Serrekunda / Banjul",
+        usingLiveGps = false,
+        cameraTarget = MapCameraTarget(fallback.latitude, fallback.longitude, 12.2),
+      )
+    }
+    ensureInitialOsmPitchesLoaded()
   }
 
   fun recenterMapToAnchor() {
@@ -891,13 +1324,14 @@ class FootballHubViewModel(
           MapCameraTarget(
             latitude = state.playerAnchorLat,
             longitude = state.playerAnchorLon,
-            zoom = 12.6,
+            zoom = if (state.usingLiveGps) 13.4 else 12.4,
           )
       )
     }
   }
 
   fun selectMapFilter(filter: String) {
+    if (!MapTileConfig.ENABLE_OSM_PITCHES && filter == "OSM Pitches") return
     _controls.update { it.copy(selectedMapFilter = filter) }
     if (filter == "OSM Pitches") {
       val firstOsm = _osmState.value.osmPitches.firstOrNull()
@@ -912,16 +1346,17 @@ class FootballHubViewModel(
   fun selectMapTurf(turfId: String) {
     _controls.update { it.copy(selectedTurfId = turfId) }
     _osmState.update { state ->
-      val turf = verifiedTurfs.value.firstOrNull { it.id == turfId }
+      val turf = mapVerifiedListings.value.firstOrNull { it.id == turfId }
       state.copy(
         selectedOsmPitchId = null,
         cameraTarget =
-          turf?.let { MapCameraTarget(it.latitude, it.longitude, 13.6) } ?: state.cameraTarget,
+          turf?.let { MapCameraTarget(it.latitude, it.longitude, 13.8) } ?: state.cameraTarget,
       )
     }
   }
 
   fun selectOsmPitch(pitchId: String) {
+    if (!MapTileConfig.ENABLE_OSM_PITCHES) return
     _osmState.update { state ->
       val pitch = state.osmPitches.firstOrNull { it.id == pitchId }
       state.copy(
@@ -932,20 +1367,252 @@ class FootballHubViewModel(
     }
   }
 
-  fun setPrefillChallengeTurf(turfName: String?) {
-    _controls.update { it.copy(prefillChallengeTurf = turfName) }
+  fun selectRouteTravelMode(
+    mode: RouteTravelMode,
+    turf: TurfListing?,
+    hasRealLocation: Boolean,
+    playerLat: Double?,
+    playerLon: Double?,
+  ) {
+    val activeRoute = _routeState.value.route
+    _routeState.update { it.copy(selectedMode = mode) }
+    if (turf != null && activeRoute != null && activeRoute.turfId == turf.id) {
+      showRouteToTurf(
+        turf = turf,
+        hasRealLocation = hasRealLocation,
+        playerLat = playerLat,
+        playerLon = playerLon,
+        modeOverride = mode,
+        fitCamera = true,
+        ignoreCache = false,
+      )
+    }
+  }
+
+  fun showRouteToTurf(
+    turf: TurfListing,
+    hasRealLocation: Boolean,
+    playerLat: Double?,
+    playerLon: Double?,
+    modeOverride: RouteTravelMode? = null,
+    fitCamera: Boolean = true,
+    ignoreCache: Boolean = false,
+  ) {
+    val mode = modeOverride ?: _routeState.value.selectedMode
+    if (!hasRealLocation || playerLat == null || playerLon == null) {
+      routeRequestJob?.cancel()
+      _routeState.update {
+        it.copy(
+          selectedMode = mode,
+          route = null,
+          progress = null,
+          isLoading = false,
+          statusTurfId = turf.id,
+          statusMessage = "Turn on location to see the route",
+          arrivedBannerVisible = false,
+        )
+      }
+      return
+    }
+    if (!turf.hasValidCoordinates()) {
+      _routeState.update {
+        it.copy(
+          selectedMode = mode,
+          route = null,
+          progress = null,
+          isLoading = false,
+          statusTurfId = turf.id,
+          statusMessage = OpenRouteService.FRIENDLY_ROUTE_ERROR,
+          arrivedBannerVisible = false,
+        )
+      }
+      return
+    }
+
+    val start = GeoPoint(playerLat, playerLon)
+    val destination = GeoPoint(turf.latitude, turf.longitude)
+    if (RouteTrackingEngine.distanceMeters(start, destination) <= RouteTrackingEngine.ARRIVAL_THRESHOLD_METERS) {
+      routeRequestJob?.cancel()
+      _routeState.update {
+        it.copy(
+          selectedMode = mode,
+          route = null,
+          progress = null,
+          isLoading = false,
+          statusTurfId = turf.id,
+          statusMessage = "You have arrived",
+          arrivedBannerVisible = true,
+        )
+      }
+      return
+    }
+
+    routeRequestJob?.cancel()
+    _routeState.update {
+      it.copy(
+        selectedMode = mode,
+        isLoading = true,
+        statusTurfId = turf.id,
+        statusMessage = null,
+        arrivedBannerVisible = false,
+      )
+    }
+
+    routeRequestJob =
+      viewModelScope.launch {
+        val result =
+          OpenRouteService.fetchRoute(
+            turfId = turf.id,
+            turfName = turf.name,
+            start = start,
+            destination = destination,
+            mode = mode,
+            ignoreCache = ignoreCache,
+          )
+        result.fold(
+          onSuccess = { computed ->
+            val snap = RouteTrackingEngine.evaluateProgress(start, computed)
+            if (snap.hasArrived) {
+              _routeState.update {
+                it.copy(
+                  selectedMode = mode,
+                  route = null,
+                  progress = null,
+                  isLoading = false,
+                  statusTurfId = turf.id,
+                  statusMessage = "You have arrived",
+                  arrivedBannerVisible = true,
+                )
+              }
+            } else {
+              _routeState.update {
+                it.copy(
+                  selectedMode = mode,
+                  route = computed,
+                  progress = snap,
+                  isLoading = false,
+                  fitNonce = if (fitCamera) System.nanoTime() else it.fitNonce,
+                  statusTurfId = turf.id,
+                  statusMessage = null,
+                  arrivedBannerVisible = false,
+                )
+              }
+            }
+          },
+          onFailure = { error ->
+            val fallback =
+              RouteTrackingEngine.buildStraightLineFallback(
+                turfId = turf.id,
+                turfName = turf.name,
+                start = start,
+                destination = destination,
+                mode = mode,
+                nowMillis = System.currentTimeMillis(),
+              )
+            val snap = RouteTrackingEngine.evaluateProgress(start, fallback)
+            _routeState.update {
+              it.copy(
+                selectedMode = mode,
+                route = fallback,
+                progress = snap,
+                isLoading = false,
+                fitNonce = if (fitCamera) System.nanoTime() else it.fitNonce,
+                statusTurfId = turf.id,
+                statusMessage = OpenRouteService.friendlyMessage(error),
+                arrivedBannerVisible = false,
+              )
+            }
+          },
+        )
+      }
+  }
+
+  fun onRouteLocationTick(
+    playerLat: Double,
+    playerLon: Double,
+    nowMillis: Long = System.currentTimeMillis(),
+  ) {
+    val current = _routeState.value
+    val activeRoute = current.route ?: return
+    val playerPoint = GeoPoint(playerLat, playerLon)
+    val snap = RouteTrackingEngine.evaluateProgress(playerPoint, activeRoute)
+    if (snap.hasArrived) {
+      routeRequestJob?.cancel()
+      _routeState.update {
+        it.copy(
+          route = null,
+          progress = null,
+          isLoading = false,
+          statusTurfId = activeRoute.turfId,
+          statusMessage = "You have arrived",
+          arrivedBannerVisible = true,
+        )
+      }
+      return
+    }
+
+    _routeState.update { it.copy(progress = snap) }
+
+    if (snap.isOffRoute &&
+      !activeRoute.isStraightLineFallback &&
+      !current.isLoading &&
+      RouteTrackingEngine.canRecalculateOffRoute(current.lastRecalculatedAtMillis, nowMillis) &&
+      !OpenRouteService.isRateLimitPaused()
+    ) {
+      val turf = mapVerifiedListings.value.firstOrNull { it.id == activeRoute.turfId } ?: return
+      _routeState.update { it.copy(lastRecalculatedAtMillis = nowMillis) }
+      showRouteToTurf(
+        turf = turf,
+        hasRealLocation = true,
+        playerLat = playerLat,
+        playerLon = playerLon,
+        modeOverride = activeRoute.mode,
+        fitCamera = false,
+        ignoreCache = true,
+      )
+    }
+  }
+
+  fun clearActiveRoute(keepStatusMessage: Boolean = false) {
+    routeRequestJob?.cancel()
+    _routeState.update {
+      it.copy(
+        route = null,
+        progress = null,
+        isLoading = false,
+        statusTurfId = if (keepStatusMessage) it.statusTurfId else null,
+        statusMessage = if (keepStatusMessage) it.statusMessage else null,
+        arrivedBannerVisible = if (keepStatusMessage) it.arrivedBannerVisible else false,
+      )
+    }
+  }
+
+  fun selectFeedFilter(filter: String) {
+    _controls.update { it.copy(selectedFeedFilter = filter) }
+  }
+
+  fun requestOpenCreateChallenge(turfName: String? = null, area: String? = null) {
+    _controls.update {
+      it.copy(
+        openCreateChallengeRequested = true,
+        prefillChallengeTurfName = turfName,
+        prefillChallengeArea = area,
+      )
+    }
+  }
+
+  fun consumeOpenCreateChallengeRequest() {
+    _controls.update {
+      it.copy(
+        openCreateChallengeRequested = false,
+        prefillChallengeTurfName = null,
+        prefillChallengeArea = null,
+      )
+    }
   }
 
   fun selectTournamentTab(tab: String) {
     _controls.update { it.copy(selectedTournamentTab = tab) }
-  }
-
-  fun selectChallengeTab(tab: String) {
-    _controls.update { it.copy(selectedChallengeTab = tab) }
-  }
-
-  fun selectCompetitionsSubTab(index: Int) {
-    _controls.update { it.copy(competitionsSubTab = index) }
   }
 
   fun selectTeam(teamId: String) {
@@ -959,17 +1626,26 @@ class FootballHubViewModel(
   fun bookTurf(turf: TurfVenue, dateLabel: String, timeSlot: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.createBooking(turf, dateLabel, timeSlot)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) {
-              "Booked ${turf.name} for $dateLabel • $timeSlot"
-            } else {
-              "Could not complete booking: ${result.exceptionOrNull()?.localizedMessage ?: "Error"}"
-            },
-        )
+      try {
+        val result = repository.createBooking(turf, dateLabel, timeSlot)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) {
+                "Booked ${turf.name} for $dateLabel • $timeSlot"
+              } else {
+                AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "bookTurf")
+              },
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "bookTurf"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
@@ -977,14 +1653,23 @@ class FootballHubViewModel(
   fun cancelBooking(bookingId: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.cancelBooking(bookingId)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Booking cancelled."
-            else "Failed to cancel booking.",
-        )
+      try {
+        val result = repository.cancelBooking(bookingId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Booking cancelled."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "cancelBooking"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "cancelBooking"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
@@ -992,63 +1677,829 @@ class FootballHubViewModel(
   fun registerForTournament(tournament: Tournament, teamName: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.registerForTournament(tournament, teamName)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          statusMessage =
-            if (result.isSuccess) "Registered $teamName for ${tournament.title}!"
-            else "Registration failed.",
-        )
+      try {
+        val result = repository.registerForTournament(tournament, teamName)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Registered $teamName for ${tournament.title}!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "registerForTournament"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "registerForTournament"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun createChallenge(
-    hostTeamName: String,
-    turfName: String,
-    stakeLabel: String,
-    format: String,
-    scheduleLabel: String,
+  fun observeOwnerTournamentRegistrations(
+    tournamentId: String
+  ): Flow<UiState<List<TeamTournamentRegistration>>> =
+    repository
+      .observeTournamentRegistrations(tournamentId)
+      .map<List<TeamTournamentRegistration>, UiState<List<TeamTournamentRegistration>>> {
+        UiState.Success(it)
+      }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load registrations")))
+      }
+
+  fun observeOwnerTournamentMatches(
+    tournamentId: String
+  ): Flow<UiState<List<TournamentMatch>>> =
+    repository
+      .observeTournamentMatches(tournamentId)
+      .map<List<TournamentMatch>, UiState<List<TournamentMatch>>> {
+        UiState.Success(it)
+      }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load fixtures")))
+      }
+
+  fun observePlayerTournamentMatches(
+    tournamentId: String
+  ): Flow<UiState<List<TournamentMatch>>> =
+    repository
+      .observeTournamentMatches(tournamentId)
+      .map<List<TournamentMatch>, UiState<List<TournamentMatch>>> {
+        UiState.Success(it)
+      }
+      .catch { error ->
+        emit(UiState.Error(unwrapFirestoreMessage(error, "Failed to load matches")))
+      }
+
+  fun saveOwnerTournament(
+    turf: TurfListing,
+    existingTournament: TurfTournament?,
+    name: String,
+    bannerPhoto: String,
+    format: String = "knockout",
+    startDate: String,
+    endDate: String,
+    registrationDeadline: String,
+    maxTeams: Long,
+    entryFee: Long,
+    prizeText: String,
+    rules: String,
+    publishNow: Boolean,
+    onResult: (Result<String>) -> Unit,
   ) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result =
-        repository.createChallenge(hostTeamName, turfName, stakeLabel, format, scheduleLabel)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          selectedChallengeTab = "My Challenges",
-          statusMessage =
-            if (result.isSuccess) "Challenge posted for $turfName!"
-            else "Failed to post challenge.",
-        )
+      var deliveredResult: Result<String>? = null
+      try {
+        val result =
+          repository.saveTournament(
+            turf = turf,
+            existingTournament = existingTournament,
+            name = name,
+            bannerPhoto = bannerPhoto,
+            format = format,
+            startDate = startDate,
+            endDate = endDate,
+            registrationDeadline = registrationDeadline,
+            maxTeams = maxTeams,
+            entryFee = entryFee,
+            prizeText = prizeText,
+            rules = rules,
+            publishNow = publishNow,
+          )
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(
+              statusMessage =
+                if (publishNow) "Tournament published!" else "Tournament saved as draft.",
+            )
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "saveOwnerTournament", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "saveOwnerTournament", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
+      deliveredResult?.let(onResult)
     }
   }
 
-  fun joinSeedChallenge(seed: SeedChallenge, playerTeamName: String) {
+  fun publishOwnerDraftTournament(tournamentId: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.joinSeedChallenge(seed, playerTeamName)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          selectedChallengeTab = "Accepted",
-          statusMessage =
-            if (result.isSuccess) "Joined ${seed.hostTeamName} challenge at ${seed.turfName}!"
-            else "Could not join challenge.",
-        )
+      try {
+        val result = repository.publishDraftTournament(tournamentId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Tournament published! Players can now see and register."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "publishOwnerDraftTournament"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "publishOwnerDraftTournament"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }
 
-  fun markChallengeCompleted(challengeId: String) {
+  fun updateOwnerTournamentStatus(
+    tournamentId: String,
+    newStatus: String,
+    winnerTeamName: String? = null,
+  ) {
     viewModelScope.launch {
-      val result = repository.markChallengeCompleted(challengeId)
-      if (result.isSuccess) {
-        _controls.update { it.copy(statusMessage = "Match marked as completed.") }
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.updateTournamentStatus(tournamentId, newStatus, winnerTeamName)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Tournament marked as ${GambianSlotTimeHelper.tournamentStatusLabel(newStatus)}."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "updateOwnerTournamentStatus"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "updateOwnerTournamentStatus"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
+    }
+  }
+
+  fun decideOwnerTournamentRegistration(
+    tournamentId: String,
+    registration: TeamTournamentRegistration,
+    newStatus: String,
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.updateTeamRegistrationDecision(tournamentId, registration, newStatus)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) {
+                if (newStatus == "approved") "${registration.teamName} approved."
+                else "${registration.teamName} rejected."
+              } else {
+                AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "decideOwnerTournamentRegistration")
+              },
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(e, TAG, "decideOwnerTournamentRegistration")
+          )
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun toggleOwnerRegistrationPaid(
+    tournamentId: String,
+    registrationId: String,
+    paid: Boolean,
+  ) {
+    viewModelScope.launch {
+      val result = repository.toggleTeamRegistrationPaid(tournamentId, registrationId, paid)
+      if (result.isFailure) {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "toggleOwnerRegistrationPaid")
+          )
+        }
+      }
+    }
+  }
+
+  fun generateOwnerTournamentFixtures(
+    tournamentId: String,
+    format: String = "knockout",
+    groupCount: Int? = null,
+    advancePerGroup: Int? = null,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result =
+          repository.generateFixtures(
+            tournamentId = tournamentId,
+            format = format,
+            groupCount = groupCount,
+            advancePerGroup = advancePerGroup,
+          )
+        val formatLabel =
+          when (format) {
+            "league" -> "league"
+            "groups_knockout" -> "group-stage"
+            else -> "knockout"
+          }
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Registration closed and $formatLabel fixtures generated!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "generateOwnerTournamentFixtures")
+          )
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(e, TAG, "generateOwnerTournamentFixtures")
+          )
+        }
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun shuffleOwnerTournamentDraw(tournamentId: String) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.shuffleDraw(tournamentId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Draw shuffled! New matchups are ready."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "shuffleOwnerTournamentDraw")
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(e, TAG, "shuffleOwnerTournamentDraw")
+          )
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun cancelOwnerTournament(tournamentId: String) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      try {
+        val result = repository.cancelTournament(tournamentId)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Tournament cancelled and reserved pitch times freed."
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "cancelOwnerTournament")
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(e, TAG, "cancelOwnerTournament")
+          )
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+    }
+  }
+
+  fun observeOwnerDayScheduleForDate(turfId: String, dateIso: String): Flow<TurfDaySchedule?> =
+    repository.observeDaySchedule(turfId, dateIso).catch { emit(null) }
+
+  fun scheduleOwnerTournamentMatch(
+    turfId: String,
+    tournamentId: String,
+    matchId: String,
+    dateIso: String,
+    startMinute: Int,
+    durationMinutes: Int,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result =
+          repository.scheduleTournamentMatch(
+            turfId = turfId,
+            tournamentId = tournamentId,
+            matchId = matchId,
+            dateIso = dateIso,
+            startMinute = startMinute,
+            durationMinutes = durationMinutes,
+          )
+        if (result.isSuccess) {
+          val start12 =
+            GambianSlotTimeHelper.formatHhMmTo12Hour(GambianSlotTimeHelper.minutesToHhMm(startMinute))
+          val dateText = GambianSlotTimeHelper.formatTournamentSingleDate(dateIso)
+          _controls.update {
+            it.copy(statusMessage = "Match scheduled for $dateText • $start12 GMT.")
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "scheduleOwnerTournamentMatch", result.exceptionOrNull())
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "scheduleOwnerTournamentMatch", e)
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun startOwnerTournamentMatch(
+    tournamentId: String,
+    matchId: String,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result = repository.startTournamentMatch(tournamentId, matchId)
+        if (result.isSuccess) {
+          liveScoreMutex.withLock {
+            _liveGoalHistory.update { it - matchId }
+            _optimisticLiveScores.update { it - matchId }
+            lastKnownLiveScores[matchId] = 0 to 0
+          }
+          _controls.update { it.copy(statusMessage = "Match is now LIVE!") }
+        } else {
+          AppErrorMapper.logError(TAG, "startOwnerTournamentMatch", result.exceptionOrNull())
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "startOwnerTournamentMatch", e)
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun adjustOwnerLiveMatchScore(
+    tournamentId: String,
+    matchId: String,
+    snapshotHome: Int,
+    snapshotAway: Int,
+    deltaHome: Int,
+    deltaAway: Int,
+    onError: (String) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      liveScoreMutex.withLock {
+        val base = lastKnownLiveScores[matchId] ?: (snapshotHome to snapshotAway)
+        val nextHome = (base.first + deltaHome).coerceIn(0, 99)
+        val nextAway = (base.second + deltaAway).coerceIn(0, 99)
+        if (nextHome == base.first && nextAway == base.second) return@withLock
+
+        val nextPair = nextHome to nextAway
+        lastKnownLiveScores[matchId] = nextPair
+        liveInFlightCounts[matchId] = (liveInFlightCounts[matchId] ?: 0) + 1
+        _liveGoalHistory.update { map ->
+          map + (matchId to (map[matchId].orEmpty() + base))
+        }
+        _optimisticLiveScores.update { it + (matchId to nextPair) }
+
+        try {
+          val result =
+            repository.updateLiveTournamentMatchScore(
+              tournamentId = tournamentId,
+              matchId = matchId,
+              homeScore = nextHome,
+              awayScore = nextAway,
+            )
+          if (result.isFailure) {
+            lastKnownLiveScores[matchId] = base
+            _liveGoalHistory.update { map ->
+              val current = map[matchId].orEmpty()
+              if (current.isNotEmpty()) map + (matchId to current.dropLast(1)) else map
+            }
+            val msg =
+              AppErrorMapper.toUserMessage(
+                result.exceptionOrNull(),
+                TAG,
+                "adjustOwnerLiveMatchScore",
+              )
+            onError(msg)
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          lastKnownLiveScores[matchId] = base
+          onError(AppErrorMapper.toUserMessage(e, TAG, "adjustOwnerLiveMatchScore"))
+        } finally {
+          val remaining = ((liveInFlightCounts[matchId] ?: 1) - 1).coerceAtLeast(0)
+          if (remaining == 0) {
+            liveInFlightCounts.remove(matchId)
+            _optimisticLiveScores.update { it - matchId }
+          } else {
+            liveInFlightCounts[matchId] = remaining
+          }
+        }
+      }
+    }
+  }
+
+  fun undoOwnerLastLiveGoal(
+    tournamentId: String,
+    matchId: String,
+    onError: (String) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      liveScoreMutex.withLock {
+        val stack = _liveGoalHistory.value[matchId].orEmpty()
+        if (stack.isEmpty()) return@withLock
+        val prevPair = stack.last()
+        val beforeUndo = lastKnownLiveScores[matchId]
+        lastKnownLiveScores[matchId] = prevPair
+        liveInFlightCounts[matchId] = (liveInFlightCounts[matchId] ?: 0) + 1
+        _liveGoalHistory.update { it + (matchId to stack.dropLast(1)) }
+        _optimisticLiveScores.update { it + (matchId to prevPair) }
+
+        try {
+          val result =
+            repository.updateLiveTournamentMatchScore(
+              tournamentId = tournamentId,
+              matchId = matchId,
+              homeScore = prevPair.first,
+              awayScore = prevPair.second,
+            )
+          if (result.isFailure) {
+            if (beforeUndo != null) lastKnownLiveScores[matchId] = beforeUndo
+            _liveGoalHistory.update { it + (matchId to stack) }
+            onError(
+              AppErrorMapper.toUserMessage(
+                result.exceptionOrNull(),
+                TAG,
+                "undoOwnerLastLiveGoal",
+              )
+            )
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          if (beforeUndo != null) lastKnownLiveScores[matchId] = beforeUndo
+          _liveGoalHistory.update { it + (matchId to stack) }
+          onError(AppErrorMapper.toUserMessage(e, TAG, "undoOwnerLastLiveGoal"))
+        } finally {
+          val remaining = ((liveInFlightCounts[matchId] ?: 1) - 1).coerceAtLeast(0)
+          if (remaining == 0) {
+            liveInFlightCounts.remove(matchId)
+            _optimisticLiveScores.update { it - matchId }
+          } else {
+            liveInFlightCounts[matchId] = remaining
+          }
+        }
+      }
+    }
+  }
+
+  fun saveOwnerTournamentMatchResult(
+    tournamentId: String,
+    matchId: String,
+    homeScore: Int,
+    awayScore: Int,
+    decidedOnPenalties: Boolean = false,
+    penaltyWinner: String? = null,
+    walkoverWinner: String? = null,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result =
+          repository.saveMatchResult(
+            tournamentId = tournamentId,
+            matchId = matchId,
+            homeScore = homeScore,
+            awayScore = awayScore,
+            decidedOnPenalties = decidedOnPenalties,
+            penaltyWinner = penaltyWinner,
+            walkoverWinner = walkoverWinner,
+          )
+        if (result.isSuccess) {
+          liveScoreMutex.withLock {
+            _liveGoalHistory.update { it - matchId }
+            _optimisticLiveScores.update { it - matchId }
+            lastKnownLiveScores.remove(matchId)
+          }
+          _controls.update { it.copy(statusMessage = "Match result saved.") }
+        } else {
+          AppErrorMapper.logError(TAG, "saveOwnerTournamentMatchResult", result.exceptionOrNull())
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "saveOwnerTournamentMatchResult", e)
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun resolveOwnerLeagueChampionTie(
+    tournamentId: String,
+    championTeamName: String,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result = repository.resolveLeagueChampionTie(tournamentId, championTeamName)
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "$championTeamName crowned champion!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "resolveOwnerLeagueChampionTie"),
+          )
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "resolveOwnerLeagueChampionTie"))
+        }
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun confirmOwnerGroupQualifiers(
+    tournamentId: String,
+    tieDecisions: Map<String, List<String>> = emptyMap(),
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var delivered: Result<Unit>? = null
+      try {
+        val result =
+          repository.confirmGroupQualifiersAndGenerateKnockout(
+            tournamentId = tournamentId,
+            tieDecisions = tieDecisions,
+          )
+        _controls.update {
+          it.copy(
+            statusMessage =
+              if (result.isSuccess) "Qualifiers confirmed and knockout bracket generated!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "confirmOwnerGroupQualifiers"),
+          )
+        }
+        delivered = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "confirmOwnerGroupQualifiers"))
+        }
+        delivered = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      delivered?.let(onResult)
+    }
+  }
+
+  fun registerForPublishedTournament(
+    tournament: TurfTournament,
+    teamName: String,
+    captainName: String,
+    captainPhone: String,
+    onResult: (Result<String>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<String>? = null
+      try {
+        val result =
+          repository.registerForPublishedTournament(
+            tournament = tournament,
+            teamName = teamName,
+            captainName = captainName,
+            captainPhone = captainPhone,
+          )
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(statusMessage = "Registered $teamName for ${tournament.name}!")
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "registerForPublishedTournament", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "registerForPublishedTournament", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
+    }
+  }
+
+  fun observeChallengeContact(challengeId: String, contactId: String): Flow<ChallengeContact?> =
+    repository.observeChallengeContact(challengeId, contactId)
+
+  fun createChallenge(
+    hostTeamName: String,
+    hostCaptainName: String,
+    hostPhone: String,
+    format: String,
+    whereType: String,
+    selectedTurfId: String?,
+    areaInput: String,
+    scheduledAtMillis: Long,
+    feeRule: String,
+    note: String,
+    onResult: (Result<String>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<String>? = null
+      try {
+        val result =
+          repository.createChallenge(
+            hostTeamName = hostTeamName,
+            hostCaptainName = hostCaptainName,
+            hostPhone = hostPhone,
+            format = format,
+            whereType = whereType,
+            selectedTurfId = selectedTurfId,
+            areaInput = areaInput,
+            scheduledAtMillis = scheduledAtMillis,
+            feeRule = feeRule,
+            note = note,
+          )
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(statusMessage = "Challenge posted! Captains can now accept it.")
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "createChallenge", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "createChallenge", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
+    }
+  }
+
+  fun acceptChallenge(
+    challengeId: String,
+    acceptedTeamName: String,
+    acceptedCaptainName: String,
+    acceptedPhone: String,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<Unit>? = null
+      try {
+        val result =
+          repository.acceptChallenge(
+            challengeId = challengeId,
+            acceptedTeamName = acceptedTeamName,
+            acceptedCaptainName = acceptedCaptainName,
+            acceptedPhone = acceptedPhone,
+          )
+        if (result.isSuccess) {
+          _controls.update {
+            it.copy(statusMessage = "Challenge accepted! Check My Challenges for captain contact.")
+          }
+        } else {
+          AppErrorMapper.logError(TAG, "acceptChallenge", result.exceptionOrNull())
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        AppErrorMapper.logError(TAG, "acceptChallenge", e)
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
+    }
+  }
+
+  fun cancelChallenge(
+    challengeId: String,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<Unit>? = null
+      try {
+        val result = repository.cancelChallenge(challengeId)
+        if (result.isSuccess) {
+          _controls.update { it.copy(statusMessage = "Challenge cancelled.") }
+        } else {
+          _controls.update {
+            it.copy(statusMessage = AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "cancelChallenge"))
+          }
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "cancelChallenge"))
+        }
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
+    }
+  }
+
+  fun markChallengeCompleted(
+    challengeId: String,
+    onResult: (Result<Unit>) -> Unit = {},
+  ) {
+    viewModelScope.launch {
+      _controls.update { it.copy(isActionBusy = true) }
+      var deliveredResult: Result<Unit>? = null
+      try {
+        val result = repository.markChallengeCompleted(challengeId)
+        if (result.isSuccess) {
+          _controls.update { it.copy(statusMessage = "Challenge marked completed.") }
+        } else {
+          _controls.update {
+            it.copy(
+              statusMessage = AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "markChallengeCompleted")
+            )
+          }
+        }
+        deliveredResult = result
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "markChallengeCompleted"))
+        }
+        deliveredResult = Result.failure(e)
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
+      }
+      deliveredResult?.let(onResult)
     }
   }
 
@@ -1061,6 +2512,12 @@ class FootballHubViewModel(
             statusMessage =
               if (currentlyFavorited) "Removed ${turf.name} from saved turfs"
               else "Saved ${turf.name} to favorites"
+          )
+        }
+      } else {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "toggleFavoriteTurf")
           )
         }
       }
@@ -1078,6 +2535,12 @@ class FootballHubViewModel(
               else "Following ${team.name}"
           )
         }
+      } else {
+        _controls.update {
+          it.copy(
+            statusMessage = AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "toggleFollowTeam")
+          )
+        }
       }
     }
   }
@@ -1085,15 +2548,24 @@ class FootballHubViewModel(
   fun updateProfile(displayName: String, handle: String, city: String) {
     viewModelScope.launch {
       _controls.update { it.copy(isActionBusy = true) }
-      val result = repository.updatePlayerProfile(displayName, handle, city)
-      _controls.update {
-        it.copy(
-          isActionBusy = false,
-          selectedCity = city.ifEmpty { it.selectedCity },
-          statusMessage =
-            if (result.isSuccess) "Player profile updated!"
-            else "Failed to update profile.",
-        )
+      try {
+        val result = repository.updatePlayerProfile(displayName, handle, city)
+        _controls.update {
+          it.copy(
+            selectedCity = city.ifEmpty { it.selectedCity },
+            statusMessage =
+              if (result.isSuccess) "Player profile updated!"
+              else AppErrorMapper.toUserMessage(result.exceptionOrNull(), TAG, "updateProfile"),
+          )
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        _controls.update {
+          it.copy(statusMessage = AppErrorMapper.toUserMessage(e, TAG, "updateProfile"))
+        }
+      } finally {
+        _controls.update { it.copy(isActionBusy = false) }
       }
     }
   }

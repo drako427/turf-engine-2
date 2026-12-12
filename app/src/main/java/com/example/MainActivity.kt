@@ -49,6 +49,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.catalog.GambianFootballCatalog
+import com.example.data.catalog.GambianSlotTimeHelper
 import com.example.data.model.TurfVenue
 import com.example.data.repository.FootballHubRepository
 import com.example.ui.auth.AuthScreen
@@ -196,27 +197,35 @@ fun FootballHubAuthenticatedShell(
 
   val controls by viewModel.controls.collectAsStateWithLifecycle()
   val osmState by viewModel.osmState.collectAsStateWithLifecycle()
+  val routeState by viewModel.routeState.collectAsStateWithLifecycle()
   val profileState by viewModel.profileState.collectAsStateWithLifecycle()
   val bookingsState by viewModel.bookingsState.collectAsStateWithLifecycle()
   val registrationsState by viewModel.registrationsState.collectAsStateWithLifecycle()
-  val challengesState by viewModel.challengesState.collectAsStateWithLifecycle()
+  val openChallengesState by viewModel.openChallengesState.collectAsStateWithLifecycle()
+  val myPostedChallengesState by viewModel.myPostedChallengesState.collectAsStateWithLifecycle()
+  val myAcceptedChallengesState by viewModel.myAcceptedChallengesState.collectAsStateWithLifecycle()
   val favoritesState by viewModel.favoritesState.collectAsStateWithLifecycle()
-  val verifiedTurfs by viewModel.verifiedTurfs.collectAsStateWithLifecycle()
+  val mapVerifiedListings by viewModel.mapVerifiedListings.collectAsStateWithLifecycle()
   val remoteVerifiedTurfIds by viewModel.remoteVerifiedTurfIds.collectAsStateWithLifecycle()
   val homeVerifiedListingsState by viewModel.homeVerifiedListingsState.collectAsStateWithLifecycle()
-  val homeTodaySlotsCache by viewModel.homeTodaySlotsCache.collectAsStateWithLifecycle()
+  val homeTodaySchedulesCache by viewModel.homeTodaySchedulesCache.collectAsStateWithLifecycle()
   val isHomeRefreshing by viewModel.isHomeRefreshing.collectAsStateWithLifecycle()
   val homeRefreshNonce by viewModel.homeRefreshNonce.collectAsStateWithLifecycle()
   val ownerTurfsState by viewModel.ownerTurfsState.collectAsStateWithLifecycle()
   val selectedOwnerDateIso by viewModel.selectedOwnerDateIso.collectAsStateWithLifecycle()
-  val ownerTodayNowSlots by viewModel.ownerTodayNowSlots.collectAsStateWithLifecycle()
-  val ownerSelectedDateSlotsState by viewModel.ownerSelectedDateSlotsState.collectAsStateWithLifecycle()
+  val ownerTodaySchedule by viewModel.ownerTodaySchedule.collectAsStateWithLifecycle()
+  val ownerSelectedDateScheduleState by viewModel.ownerSelectedDateScheduleState.collectAsStateWithLifecycle()
   val ownerVenueBookingsState by viewModel.ownerVenueBookingsState.collectAsStateWithLifecycle()
+  val ownerTournamentsState by viewModel.ownerTournamentsState.collectAsStateWithLifecycle()
+  val publicTournamentsState by viewModel.publicTournamentsState.collectAsStateWithLifecycle()
+  val liveScoreOverrides by viewModel.optimisticLiveScores.collectAsStateWithLifecycle()
+  val liveGoalHistory by viewModel.liveGoalHistory.collectAsStateWithLifecycle()
 
   val profile = (profileState as? UiState.Success)?.data
   val bookings = (bookingsState as? UiState.Success)?.data.orEmpty()
   val registrations = (registrationsState as? UiState.Success)?.data.orEmpty()
-  val challenges = (challengesState as? UiState.Success)?.data.orEmpty()
+  val postedChallenges = (myPostedChallengesState as? UiState.Success)?.data.orEmpty()
+  val acceptedChallenges = (myAcceptedChallengesState as? UiState.Success)?.data.orEmpty()
   val favorites = (favoritesState as? UiState.Success)?.data.orEmpty()
 
   val performSignOut: () -> Unit = {
@@ -255,54 +264,106 @@ fun FootballHubAuthenticatedShell(
         profile = profile,
         turf = verifiedOwnerTurf,
         selectedDateIso = selectedOwnerDateIso,
-        todayNowSlots = ownerTodayNowSlots,
-        slotsState = ownerSelectedDateSlotsState,
+        todaySchedule = ownerTodaySchedule,
+        selectedDateScheduleState = ownerSelectedDateScheduleState,
         bookingsState = ownerVenueBookingsState,
+        tournamentsState = ownerTournamentsState,
+        observeTournamentRegistrations = viewModel::observeOwnerTournamentRegistrations,
+        observeTournamentMatches = viewModel::observeOwnerTournamentMatches,
+        liveScoreOverrides = liveScoreOverrides,
+        liveGoalHistory = liveGoalHistory,
         isBusy = controls.isActionBusy,
         statusMessage = controls.statusMessage,
         onClearStatusMessage = viewModel::clearStatusMessage,
         onInitializeDay = viewModel::initializeOwnerDay,
         onSelectDate = viewModel::selectOwnerDate,
-        onAutoCompleteExpired = { nowMillis ->
-          viewModel.autoCompleteExpiredSessions(verifiedOwnerTurf.id, ownerTodayNowSlots, nowMillis)
+        onAutoCompleteExpiredFlexible = { dateIso, schedule, nowMillis ->
+          viewModel.autoCompleteExpiredFlexibleSessions(
+            turfId = verifiedOwnerTurf.id,
+            dateIso = dateIso,
+            schedule = schedule,
+            nowMillis = nowMillis,
+          )
         },
-        onCreateSessionBooking = {
+        onCreateFlexibleSessionBooking = {
           dateIso,
-          coveredSlots,
           customerName,
           phone,
-          startTime,
-          endTime,
-          hours,
+          startMinute,
+          durationMinutes,
           totalPrice,
           paymentMethod,
           startNow,
+          capEndsAtMillis,
+          delayNextBookingId,
+          delayedNextStartMillis,
+          delayedNextEndMillis,
           onResult ->
-          viewModel.createOwnerSessionBooking(
+          viewModel.createOwnerFlexibleSessionBooking(
             turfId = verifiedOwnerTurf.id,
             dateIso = dateIso,
-            coveredSlots = coveredSlots,
             customerName = customerName,
             phone = phone,
-            startTime = startTime,
-            endTime = endTime,
-            hours = hours,
+            startMinute = startMinute,
+            durationMinutes = durationMinutes,
             totalPrice = totalPrice,
             paymentMethod = paymentMethod,
             startNow = startNow,
+            capEndsAtMillis = capEndsAtMillis,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
             onResult = onResult,
           )
         },
-        onBlockSlot = { slot -> viewModel.blockOwnerSlot(verifiedOwnerTurf.id, slot.id) },
-        onUnblockSlot = { slot -> viewModel.unblockOwnerSlot(verifiedOwnerTurf.id, slot.id) },
-        onStartSession = { slots, bookingId ->
-          viewModel.startOwnerSlotSession(verifiedOwnerTurf.id, slots, bookingId)
+        onBlockFlexibleRange = { dateIso, startMinute, endMinute ->
+          viewModel.blockOwnerFlexibleRange(verifiedOwnerTurf.id, dateIso, startMinute, endMinute)
         },
-        onEndSession = { slots, bookingId ->
-          viewModel.endOwnerSession(verifiedOwnerTurf.id, slots, bookingId)
+        onUnblockFlexibleRange = { dateIso, rangeId ->
+          viewModel.unblockOwnerFlexibleRange(verifiedOwnerTurf.id, dateIso, rangeId)
         },
-        onMarkNoShow = { slots, bookingId ->
-          viewModel.markOwnerSlotNoShow(verifiedOwnerTurf.id, slots, bookingId)
+        onStartFlexibleSession = {
+          dateIso,
+          rangeId,
+          capEndsAtMillis,
+          delayNextBookingId,
+          delayedNextStartMillis,
+          delayedNextEndMillis ->
+          viewModel.startOwnerFlexibleSession(
+            turfId = verifiedOwnerTurf.id,
+            dateIso = dateIso,
+            rangeId = rangeId,
+            capEndsAtMillis = capEndsAtMillis,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
+          )
+        },
+        onExtendFlexibleSession = {
+          dateIso,
+          rangeId,
+          extendMinutes,
+          delayNextBookingId,
+          delayedNextStartMillis,
+          delayedNextEndMillis ->
+          viewModel.extendOwnerFlexibleSession(
+            turfId = verifiedOwnerTurf.id,
+            dateIso = dateIso,
+            rangeId = rangeId,
+            extendMinutes = extendMinutes,
+            delayNextBookingId = delayNextBookingId,
+            delayedNextStartMillis = delayedNextStartMillis,
+            delayedNextEndMillis = delayedNextEndMillis,
+          )
+        },
+        onEndFlexibleSessionEarly = { dateIso, rangeId ->
+          viewModel.endOwnerFlexibleSessionEarly(verifiedOwnerTurf.id, dateIso, rangeId)
+        },
+        onCancelFlexibleBooking = { dateIso, rangeId, cancelReason ->
+          viewModel.cancelOwnerFlexibleBooking(verifiedOwnerTurf.id, dateIso, rangeId, cancelReason)
+        },
+        onMarkFlexibleBookingNoShow = { dateIso, rangeId ->
+          viewModel.markOwnerFlexibleBookingNoShow(verifiedOwnerTurf.id, dateIso, rangeId)
         },
         onSaveTurfDetails = {
           turfName,
@@ -316,7 +377,9 @@ fun FootballHubAuthenticatedShell(
           closeTime,
           slotMinutes,
           photos,
-          description ->
+          description,
+          maxBookingMinutes,
+          onResult ->
           viewModel.saveOwnerTurfDetails(
             turfId = verifiedOwnerTurf.id,
             turfName = turfName,
@@ -331,8 +394,122 @@ fun FootballHubAuthenticatedShell(
             slotMinutes = slotMinutes,
             photos = photos,
             description = description,
+            maxBookingMinutes = maxBookingMinutes,
+            onResult = onResult,
           )
         },
+        onSaveOpeningHours = { openingHours, onResult ->
+          viewModel.updateOwnerTurfOpeningHours(
+            turfId = verifiedOwnerTurf.id,
+            openingHours = openingHours,
+            onResult = onResult,
+          )
+        },
+        onSaveTournament = {
+          existingTournament,
+          name,
+          bannerPhoto,
+          format,
+          startDate,
+          endDate,
+          registrationDeadline,
+          maxTeams,
+          entryFee,
+          prizeText,
+          rules,
+          publishNow,
+          onResult ->
+          viewModel.saveOwnerTournament(
+            turf = verifiedOwnerTurf,
+            existingTournament = existingTournament,
+            name = name,
+            bannerPhoto = bannerPhoto,
+            format = format,
+            startDate = startDate,
+            endDate = endDate,
+            registrationDeadline = registrationDeadline,
+            maxTeams = maxTeams,
+            entryFee = entryFee,
+            prizeText = prizeText,
+            rules = rules,
+            publishNow = publishNow,
+            onResult = onResult,
+          )
+        },
+        onPublishDraftTournament = viewModel::publishOwnerDraftTournament,
+        onGenerateTournamentFixtures = { tourId, format, groupCount, advancePerGroup ->
+          viewModel.generateOwnerTournamentFixtures(
+            tournamentId = tourId,
+            format = format,
+            groupCount = groupCount,
+            advancePerGroup = advancePerGroup,
+          )
+        },
+        onShuffleTournamentDraw = viewModel::shuffleOwnerTournamentDraw,
+        onCancelTournament = viewModel::cancelOwnerTournament,
+        onDecideTournamentRegistration = viewModel::decideOwnerTournamentRegistration,
+        onToggleTournamentRegistrationPaid = viewModel::toggleOwnerRegistrationPaid,
+        observeTurfDaySchedule = { dateIso ->
+          viewModel.observeOwnerDayScheduleForDate(verifiedOwnerTurf.id, dateIso)
+        },
+        onScheduleTournamentMatch = { tourId, matchId, dateIso, startMinute, durationMinutes, onResult ->
+          viewModel.scheduleOwnerTournamentMatch(
+            turfId = verifiedOwnerTurf.id,
+            tournamentId = tourId,
+            matchId = matchId,
+            dateIso = dateIso,
+            startMinute = startMinute,
+            durationMinutes = durationMinutes,
+            onResult = onResult,
+          )
+        },
+        onStartTournamentMatch = { tourId, matchId, onResult ->
+          viewModel.startOwnerTournamentMatch(
+            tournamentId = tourId,
+            matchId = matchId,
+            onResult = onResult,
+          )
+        },
+        onAdjustLiveMatchScore = { tourId, matchId, snapshotHome, snapshotAway, deltaHome, deltaAway, onError ->
+          viewModel.adjustOwnerLiveMatchScore(
+            tournamentId = tourId,
+            matchId = matchId,
+            snapshotHome = snapshotHome,
+            snapshotAway = snapshotAway,
+            deltaHome = deltaHome,
+            deltaAway = deltaAway,
+            onError = onError,
+          )
+        },
+        onUndoLastLiveGoal = { tourId, matchId, onError ->
+          viewModel.undoOwnerLastLiveGoal(
+            tournamentId = tourId,
+            matchId = matchId,
+            onError = onError,
+          )
+        },
+        onSaveMatchResult = {
+          tourId,
+          matchId,
+          homeScore,
+          awayScore,
+          decidedOnPenalties,
+          penaltyWinner,
+          walkoverWinner,
+          onResult ->
+          viewModel.saveOwnerTournamentMatchResult(
+            tournamentId = tourId,
+            matchId = matchId,
+            homeScore = homeScore,
+            awayScore = awayScore,
+            decidedOnPenalties = decidedOnPenalties,
+            penaltyWinner = penaltyWinner,
+            walkoverWinner = walkoverWinner,
+            onResult = onResult,
+          )
+        },
+        onConfirmGroupQualifiers = viewModel::confirmOwnerGroupQualifiers,
+        onResolveLeagueChampionTie = viewModel::resolveOwnerLeagueChampionTie,
         onSignOut = performSignOut,
       )
     } else {
@@ -446,7 +623,9 @@ fun FootballHubAuthenticatedShell(
 
   var selectedTab by remember { mutableStateOf(HubTab.HOME) }
   var detailTurf by remember { mutableStateOf<TurfVenue?>(null) }
+  var pendingTournamentDetailId by remember { mutableStateOf<String?>(null) }
   var showNotificationsDialog by remember { mutableStateOf(false) }
+  var isCreateChallengeOpen by remember { mutableStateOf(false) }
 
   val snackbarHostState = remember { SnackbarHostState() }
 
@@ -461,11 +640,13 @@ fun FootballHubAuthenticatedShell(
   if (detailTurf != null) {
     BackHandler { detailTurf = null }
     val turf = detailTurf!!
-    val liveSlotsToday by
-      remember(turf.id) { viewModel.observePlayerLiveSlotsToday(turf.id) }
-        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val detailOpeningHours =
+      (homeVerifiedListingsState as? UiState.Success)?.data
+        ?.firstOrNull { it.id == turf.id }
+        ?.effectiveOpeningHours()
     TurfDetailScreen(
       turf = turf,
+      openingHours = detailOpeningHours,
       isFavorited = favoriteTurfIds.contains(turf.id),
       isBusy = controls.isActionBusy,
       onBack = { detailTurf = null },
@@ -477,8 +658,34 @@ fun FootballHubAuthenticatedShell(
         detailTurf = null
         selectedTab = HubTab.PROFILE
       },
-      liveSlotsToday = liveSlotsToday,
       hasLiveSlots = remoteVerifiedTurfIds.contains(turf.id),
+      observeScheduleForDate = { dateIso -> viewModel.observePlayerDaySchedule(turf.id, dateIso) },
+      playerDisplayName = profile?.displayName.orEmpty(),
+      playerPhone = profile?.contactPhone.orEmpty(),
+      onBookFlexible = {
+        dateIso,
+        dateLabel,
+        startMinute,
+        durationMinutes,
+        customerName,
+        customerPhone,
+        onResult ->
+        viewModel.createFlexiblePlayerBooking(
+          turf = turf,
+          dateIso = dateIso,
+          dateLabel = dateLabel,
+          startMinute = startMinute,
+          durationMinutes = durationMinutes,
+          customerName = customerName,
+          customerPhone = customerPhone,
+        ) { result ->
+          if (result.isSuccess) {
+            detailTurf = null
+            selectedTab = HubTab.PROFILE
+          }
+          onResult(result)
+        }
+      },
     )
     return
   }
@@ -491,10 +698,12 @@ fun FootballHubAuthenticatedShell(
     containerColor = ObsidianBlack,
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
-      FootballBottomNavBar(
-        selectedTab = selectedTab,
-        onTabSelected = { selectedTab = it },
-      )
+      if (!(selectedTab == HubTab.COMPETITIONS && isCreateChallengeOpen)) {
+        FootballBottomNavBar(
+          selectedTab = selectedTab,
+          onTabSelected = { selectedTab = it },
+        )
+      }
     },
   ) { innerPadding ->
     Box(modifier = Modifier.fillMaxSize().padding(bottom = 0.dp)) {
@@ -502,9 +711,11 @@ fun FootballHubAuthenticatedShell(
 
       when (selectedTab) {
         HubTab.HOME -> {
+          val publicTournaments = (publicTournamentsState as? UiState.Success)?.data.orEmpty()
           HomeScreen(
             verifiedListingsState = homeVerifiedListingsState,
-            todaySlotsByTurf = homeTodaySlotsCache,
+            todaySchedulesByTurf = homeTodaySchedulesCache,
+            publicTournaments = publicTournaments,
             favoriteTurfIds = favoriteTurfIds,
             selectedCity = profile?.city ?: controls.selectedCity,
             unreadNotificationsCount = unreadCount,
@@ -520,29 +731,93 @@ fun FootballHubAuthenticatedShell(
             onPrefetchFreeNowSlots = viewModel::prefetchTodaySlotsOnceForFilter,
             onRefresh = viewModel::refreshHomeFeed,
             onOpenCompetitions = {
-              viewModel.selectCompetitionsSubTab(0)
+              viewModel.selectFeedFilter("All")
+              selectedTab = HubTab.COMPETITIONS
+            },
+            onOpenTournamentDetail = { tournament ->
+              viewModel.selectFeedFilter("Tournaments")
+              pendingTournamentDetailId = tournament.id
               selectedTab = HubTab.COMPETITIONS
             },
             modifier = Modifier.padding(top = innerPadding.calculateTopPadding() * 0f),
           )
         }
         HubTab.COMPETITIONS -> {
+          val verifiedListings =
+            (homeVerifiedListingsState as? UiState.Success)?.data.orEmpty()
           CompetitionsScreen(
-            subTab = controls.competitionsSubTab,
-            selectedTournamentTab = controls.selectedTournamentTab,
-            selectedChallengeTab = controls.selectedChallengeTab,
+            selectedFeedFilter = controls.selectedFeedFilter,
+            publicTournamentsState = publicTournamentsState,
+            openChallengesState = openChallengesState,
+            verifiedListings = verifiedListings,
             registrations = registrations,
-            challenges = challenges,
-            prefillChallengeTurf = controls.prefillChallengeTurf,
-            onConsumePrefillChallengeTurf = { viewModel.setPrefillChallengeTurf(null) },
-            onSelectSubTab = viewModel::selectCompetitionsSubTab,
-            onSelectTournamentTab = viewModel::selectTournamentTab,
-            onSelectChallengeTab = viewModel::selectChallengeTab,
-            onRegisterTournament = viewModel::registerForTournament,
-            onCreateChallenge = viewModel::createChallenge,
-            onJoinSeedChallenge = viewModel::joinSeedChallenge,
-            onMarkChallengeCompleted = viewModel::markChallengeCompleted,
+            profile = profile,
+            currentUserId = currentUserId,
+            playerAnchorLat = osmState.playerAnchorLat,
+            playerAnchorLon = osmState.playerAnchorLon,
+            isBusy = controls.isActionBusy,
+            openCreateChallengeRequested = controls.openCreateChallengeRequested,
+            prefillChallengeTurfName = controls.prefillChallengeTurfName,
+            prefillChallengeArea = controls.prefillChallengeArea,
+            initialSelectedTournamentId = pendingTournamentDetailId,
+            observeTournamentMatches = viewModel::observePlayerTournamentMatches,
+            onConsumeOpenCreateChallenge = viewModel::consumeOpenCreateChallengeRequest,
+            onConsumeInitialTournamentId = { pendingTournamentDetailId = null },
+            onSelectFeedFilter = viewModel::selectFeedFilter,
+            onRegisterPublishedTournament = { tournament, teamName, captainName, captainPhone, onResult ->
+              viewModel.registerForPublishedTournament(
+                tournament = tournament,
+                teamName = teamName,
+                captainName = captainName,
+                captainPhone = captainPhone,
+                onResult = onResult,
+              )
+            },
+            onCreateChallenge = {
+              hostTeamName,
+              hostCaptainName,
+              hostPhone,
+              format,
+              whereType,
+              selectedTurfId,
+              areaInput,
+              scheduledAtMillis,
+              feeRule,
+              note,
+              onResult ->
+              viewModel.createChallenge(
+                hostTeamName = hostTeamName,
+                hostCaptainName = hostCaptainName,
+                hostPhone = hostPhone,
+                format = format,
+                whereType = whereType,
+                selectedTurfId = selectedTurfId,
+                areaInput = areaInput,
+                scheduledAtMillis = scheduledAtMillis,
+                feeRule = feeRule,
+                note = note,
+                onResult = onResult,
+              )
+            },
+            onAcceptChallenge = {
+              challengeId,
+              acceptedTeamName,
+              acceptedCaptainName,
+              acceptedPhone,
+              onResult ->
+              viewModel.acceptChallenge(
+                challengeId = challengeId,
+                acceptedTeamName = acceptedTeamName,
+                acceptedCaptainName = acceptedCaptainName,
+                acceptedPhone = acceptedPhone,
+                onResult = onResult,
+              )
+            },
+            onCancelChallenge = { challengeId, onResult ->
+              viewModel.cancelChallenge(challengeId, onResult)
+            },
             onOpenNotifications = { showNotificationsDialog = true },
+            onCreateChallengeOpenChange = { isCreateChallengeOpen = it },
           )
         }
         HubTab.PLAY -> {
@@ -553,6 +828,9 @@ fun FootballHubAuthenticatedShell(
             favoriteTurfIds = favoriteTurfIds,
             unreadNotificationsCount = unreadCount,
             osmState = osmState,
+            verifiedListings = mapVerifiedListings,
+            todaySchedulesByTurf = homeTodaySchedulesCache,
+            routeState = routeState,
             onSearchQueryChange = viewModel::updateSearchQuery,
             onSelectFilter = viewModel::selectMapFilter,
             onSelectTurf = viewModel::selectMapTurf,
@@ -560,21 +838,26 @@ fun FootballHubAuthenticatedShell(
             onSelectOsmPlace = viewModel::selectOsmPlaceOnMap,
             onViewportBoundsChanged = viewModel::loadOsmPitchesForBounds,
             onUseDeviceCoordinates = viewModel::updatePlayerLiveCoordinates,
-            onRecenterAnchor = viewModel::recenterMapToAnchor,
+            onLocationDeniedFallback = viewModel::setMapLocationDeniedFallback,
+            onEnsureOsmPitchesLoaded = viewModel::ensureInitialOsmPitchesLoaded,
+            onCollectTurfSlots = viewModel::collectVisibleHomeTurfSlots,
             onOpenTurfDetail = { detailTurf = it },
             onHostChallengeAtPitch = { pitchName ->
-              viewModel.setPrefillChallengeTurf(pitchName)
-              viewModel.selectCompetitionsSubTab(1)
+              viewModel.requestOpenCreateChallenge(turfName = pitchName)
+              viewModel.selectFeedFilter("Challenges")
               selectedTab = HubTab.COMPETITIONS
             },
             onToggleFavoriteTurf = viewModel::toggleFavoriteTurf,
             onOpenNotifications = { showNotificationsDialog = true },
             onOpenTournaments = {
-              viewModel.selectCompetitionsSubTab(0)
+              viewModel.selectFeedFilter("Tournaments")
               selectedTab = HubTab.COMPETITIONS
             },
             onOpenTeams = { selectedTab = HubTab.TEAMS },
-            verifiedTurfs = verifiedTurfs,
+            onSelectRouteTravelMode = viewModel::selectRouteTravelMode,
+            onShowRoute = viewModel::showRouteToTurf,
+            onRouteLocationTick = viewModel::onRouteLocationTick,
+            onClearRoute = { viewModel.clearActiveRoute(keepStatusMessage = false) },
           )
         }
         HubTab.TEAMS -> {
@@ -584,7 +867,8 @@ fun FootballHubAuthenticatedShell(
             onSelectTeam = viewModel::selectTeam,
             onToggleFollow = viewModel::toggleFollowTeam,
             onChallengeTeam = {
-              viewModel.selectCompetitionsSubTab(1)
+              viewModel.requestOpenCreateChallenge()
+              viewModel.selectFeedFilter("Challenges")
               selectedTab = HubTab.COMPETITIONS
             },
           )
@@ -594,13 +878,22 @@ fun FootballHubAuthenticatedShell(
             profile = profile,
             bookings = bookings,
             registrations = registrations,
-            challenges = challenges,
+            postedChallenges = postedChallenges,
+            acceptedChallenges = acceptedChallenges,
+            observeChallengeContact = viewModel::observeChallengeContact,
             onOpenMyTeam = {
               viewModel.selectTeam("brikama_warriors")
               selectedTab = HubTab.TEAMS
             },
             onOpenNotifications = { showNotificationsDialog = true },
-            onCancelBooking = viewModel::cancelBooking,
+            onCancelBooking = viewModel::cancelPlayerBooking,
+            onCancelChallenge = { challenge -> viewModel.cancelChallenge(challenge.id) },
+            onMarkChallengeCompleted = { challenge -> viewModel.markChallengeCompleted(challenge.id) },
+            onBookTurfFromChallenge = { turfId ->
+              (homeVerifiedListingsState as? UiState.Success)?.data
+                ?.firstOrNull { it.id == turfId }
+                ?.let { detailTurf = it.toTurfVenue() }
+            },
             onUpdateProfile = viewModel::updateProfile,
             onSignOut = performSignOut,
           )

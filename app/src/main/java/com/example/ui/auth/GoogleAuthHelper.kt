@@ -9,6 +9,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.data.remote.AppErrorMapper
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -80,7 +81,7 @@ fun onGoogleSignInClicked(
     try {
       context.getString(R.string.default_web_client_id)
     } catch (e: Exception) {
-      onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+      onAuthError(AppErrorMapper.toUserMessage(e, "Auth", "missingWebClientId"))
       return
     }
 
@@ -98,14 +99,19 @@ fun onGoogleSignInClicked(
         Firebase.auth.signInWithCredential(authCredential).await()
         onAuthSuccess()
       } else {
-        onAuthError("Unexpected credential type returned.")
+        onAuthError(
+          AppErrorMapper.toUserMessage(
+            IllegalStateException("Unexpected credential type: ${credential::class.java.simpleName}"),
+            "Auth",
+            "unexpectedCredential",
+          )
+        )
       }
     } catch (e: GetCredentialCancellationException) {
       Log.w("Auth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
       onAuthCancelled()
     } catch (e: Exception) {
-      Log.e("Auth", "Google Sign-In failed", e)
-      onAuthError(e.localizedMessage ?: "Sign in failed. Please try again.")
+      onAuthError(AppErrorMapper.toUserMessage(e, "Auth", "googleSignIn"))
     }
   }
 }

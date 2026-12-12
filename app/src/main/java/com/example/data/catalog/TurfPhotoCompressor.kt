@@ -5,20 +5,26 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object TurfPhotoCompressor {
+  private const val TAG = "TurfPhotoCompressor"
   private const val MAX_DIMENSION_PX = 720
   private const val TARGET_MAX_BYTES = 72_000
   private const val DATA_URI_PREFIX = "data:image/jpeg;base64,"
 
   suspend fun compressUriToDataUri(context: Context, uri: Uri): String? =
+    compressUriToDataUriResult(context, uri).getOrNull()
+
+  suspend fun compressUriToDataUriResult(context: Context, uri: Uri): Result<String> =
     withContext(Dispatchers.IO) {
-      runCatching {
+      try {
         val resolver = context.contentResolver
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { stream ->
@@ -26,7 +32,9 @@ object TurfPhotoCompressor {
         }
         val origW = boundsOpts.outWidth
         val origH = boundsOpts.outHeight
-        if (origW <= 0 || origH <= 0) return@runCatching null
+        if (origW <= 0 || origH <= 0) {
+          throw IllegalStateException("Could not decode image bounds for $uri")
+        }
 
         var sampleSize = 1
         val maxOrig = maxOf(origW, origH)
@@ -42,7 +50,7 @@ object TurfPhotoCompressor {
         val decoded =
           resolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
-          } ?: return@runCatching null
+          } ?: throw IllegalStateException("Could not decode bitmap for $uri")
 
         val scaled = scaleDownIfNeeded(decoded)
         if (scaled !== decoded) decoded.recycle()
@@ -58,8 +66,16 @@ object TurfPhotoCompressor {
         scaled.recycle()
 
         val bytes = baos.toByteArray()
-        DATA_URI_PREFIX + Base64.encodeToString(bytes, Base64.NO_WRAP)
-      }.getOrNull()
+        Result.success(DATA_URI_PREFIX + Base64.encodeToString(bytes, Base64.NO_WRAP))
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        try {
+          Log.e(TAG, "Photo compression failed for $uri", e)
+        } catch (_: RuntimeException) {
+        }
+        Result.failure(e)
+      }
     }
 
   private fun scaleDownIfNeeded(source: Bitmap): Bitmap {
